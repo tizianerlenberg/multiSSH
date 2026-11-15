@@ -9,7 +9,9 @@
 package e2e
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -915,6 +917,80 @@ func TestExecOutputIsNotTruncated(t *testing.T) {
 		if n := strings.Count(text, "line-"); n != lines {
 			t.Fatalf("attempt %d: got %d lines, want %d", attempt, n, lines)
 		}
+	}
+}
+
+// A command asked for without a terminal runs on plain pipes, as under sshd.
+// Before, every command got a pseudo-terminal: input was echoed back, line
+// endings rewritten, stderr folded into stdout, and the end of input never
+// arrived -- so `ssh host sh -s <script` never returned, and nothing that
+// speaks a protocol over ssh (herdr --remote, rsync, git) could work through
+// the proxy at all.
+func TestExecWithoutTerminalIsBinaryCleanAndSeesEndOfInput(t *testing.T) {
+	f := setup(t)
+	f.startProxy()
+	f.startAgent()
+	f.waitForTarget(f.canonical)
+
+	c := f.dialProxy()
+	inner, _, err := f.jumpTo(c, f.canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Every byte value, including the ones a terminal would act on: ^C, ^D,
+	// ^Z, CR, LF.
+	in := make([]byte, 0, 4*256)
+	for r := 0; r < 4; r++ {
+		for b := 0; b < 256; b++ {
+			in = append(in, byte(b))
+		}
+	}
+
+	sess, err := inner.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	sess.Stdin = bytes.NewReader(in)
+	sess.Stdout, sess.Stderr = &stdout, &stderr
+
+	done := make(chan error, 1)
+	go func() { done <- sess.Run("cat; echo to-stderr >&2; exit 7") }()
+	select {
+	case err = <-done:
+	case <-time.After(20 * time.Second):
+		sess.Close()
+		t.Fatal("the command never saw the end of its input")
+	}
+	sess.Close()
+
+	var exitErr *ssh.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitStatus() != 7 {
+		t.Fatalf("exit: got %v, want status 7", err)
+	}
+	if !bytes.Equal(stdout.Bytes(), in) {
+		t.Fatalf("stdout is not the input byte for byte: got %d bytes, want %d", stdout.Len(), len(in))
+	}
+	if got := stderr.String(); got != "to-stderr\n" {
+		t.Fatalf("stderr: got %q, want %q", got, "to-stderr\n")
+	}
+
+	// A command that asks for a terminal still gets one.
+	sess, err = inner.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := sess.Output("test -t 0 && echo has-a-terminal")
+	sess.Close()
+	if err != nil {
+		t.Fatalf("exec with a terminal: %v", err)
+	}
+	if !strings.Contains(string(out), "has-a-terminal") {
+		t.Fatalf("exec with a terminal: got %q", out)
 	}
 }
 

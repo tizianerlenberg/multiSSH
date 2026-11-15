@@ -3,6 +3,8 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
@@ -78,3 +80,95 @@ func shellPath() string {
 // only reached when something the shell left behind still holds the terminal
 // open.
 const outputDrainTimeout = 5 * time.Second
+
+// errPipesUnsupported is never returned here; it exists so the caller can be
+// the same on every platform.
+var errPipesUnsupported = errors.New("commands without a terminal are not supported on this platform")
+
+// pipedCommand is a command run without a terminal: stdin, stdout and stderr
+// are three plain pipes.
+type pipedCommand struct {
+	cmd            *exec.Cmd
+	stdin          *os.File
+	stdout, stderr *os.File
+}
+
+// startPiped runs a single command on pipes. It returns the process, the
+// command's stderr, and a function that ends its input.
+//
+// The pipes are made here rather than by exec.Cmd's StdoutPipe: Wait on those
+// closes them the moment the process exits, and the caller reads the output
+// while it waits, so the last of it would be lost.
+func startPiped(command string) (ptyProcess, io.Reader, func(), error) {
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		return nil, nil, nil, err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		return nil, nil, nil, err
+	}
+
+	cmd := exec.Command(shellPath(), "-c", command)
+	cmd.Env = os.Environ()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
+	// Its own session, as the terminal variant gets from the pty: Terminate
+	// signals the whole group.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	err = cmd.Start()
+	// The child holds its own copies now; ours would keep the pipes open
+	// after it has gone.
+	inR.Close()
+	outW.Close()
+	errW.Close()
+	if err != nil {
+		inW.Close()
+		outR.Close()
+		errR.Close()
+		return nil, nil, nil, err
+	}
+
+	p := &pipedCommand{cmd: cmd, stdin: inW, stdout: outR, stderr: errR}
+	return p, errR, func() { inW.Close() }, nil
+}
+
+func (p *pipedCommand) Read(b []byte) (int, error)  { return p.stdout.Read(b) }
+func (p *pipedCommand) Write(b []byte) (int, error) { return p.stdin.Write(b) }
+
+// Resize has nothing to resize: there is no terminal.
+func (p *pipedCommand) Resize(cols, rows uint16) error { return nil }
+
+func (p *pipedCommand) Wait() (uint32, error) {
+	err := p.cmd.Wait()
+	if ee, ok := err.(*exec.ExitError); ok {
+		if code := ee.ExitCode(); code >= 0 {
+			return uint32(code), nil
+		}
+		// Killed by a signal: report it the way a shell would.
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return uint32(128 + int(ws.Signal())), nil
+		}
+		return 1, nil
+	}
+	return 0, err
+}
+
+func (p *pipedCommand) Terminate() {
+	p.stdin.Close()
+	p.stdout.Close()
+	p.stderr.Close()
+	if p.cmd.Process != nil {
+		syscall.Kill(-p.cmd.Process.Pid, syscall.SIGHUP)
+	}
+}

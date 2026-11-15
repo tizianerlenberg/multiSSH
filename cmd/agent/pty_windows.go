@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"time"
@@ -130,3 +131,11 @@ func (s *windowsShell) Terminate() {
 // having run even once before the channel is closed. A fraction of a second
 // covers that with room to spare.
 const outputDrainTimeout = 300 * time.Millisecond
+
+// errPipesUnsupported makes the caller fall back to the pseudo-console.
+var errPipesUnsupported = errors.New("commands without a terminal are not supported on this platform")
+
+// startPiped is not implemented on Windows; every command keeps its ConPTY.
+func startPiped(command string) (ptyProcess, io.Reader, func(), error) {
+	return nil, nil, nil, errPipesUnsupported
+}

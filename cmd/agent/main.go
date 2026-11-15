@@ -468,6 +468,7 @@ func serveSession(nc ssh.NewChannel) {
 		winCols = uint16(80)
 		winRows = uint16(24)
 		term    = "xterm"
+		wantPTY bool
 		started bool
 	)
 
@@ -519,14 +520,42 @@ func serveSession(nc ssh.NewChannel) {
 		}
 		started = true
 
-		s, err := startShell(command, term, winCols, winRows)
+		// A command the client asked for without a terminal runs on plain
+		// pipes, as it does under sshd. Programs that speak a protocol over
+		// ssh (rsync, git, anything fed a script on stdin) need exactly that:
+		// bytes untouched in both directions, stderr kept apart, and an end
+		// of input they can see. A terminal gives them none of the three --
+		// `ssh host sh -s <script` simply never returned. Where pipes are not
+		// implemented (Windows) the terminal remains, as before.
+		var (
+			s        ptyProcess
+			errOut   io.Reader
+			closeIn  func()
+			err      error
+			viaPipes = command != "" && !wantPTY
+		)
+		if viaPipes {
+			s, errOut, closeIn, err = startPiped(command)
+			if err == errPipesUnsupported {
+				viaPipes = false
+			}
+		}
+		if !viaPipes {
+			errOut, closeIn = nil, nil
+			s, err = startShell(command, term, winCols, winRows)
+		}
 		if err != nil {
 			fmt.Fprintf(ch, "multissh: cannot start shell: %v\r\n", err)
 			return false
 		}
 		shell = s
 
-		go io.Copy(s, ch)
+		go func() {
+			io.Copy(s, ch)
+			if closeIn != nil {
+				closeIn()
+			}
+		}()
 
 		// The output copy is waited on, not fired and forgotten.
 		//
@@ -538,7 +567,15 @@ func serveSession(nc ssh.NewChannel) {
 		// showed up as an exec returning nothing at all under load.
 		drained := make(chan struct{})
 		go func() {
+			errDone := make(chan struct{})
+			go func() {
+				if errOut != nil {
+					io.Copy(ch.Stderr(), errOut)
+				}
+				close(errDone)
+			}()
 			io.Copy(ch, s)
+			<-errDone
 			close(drained)
 		}()
 
@@ -565,6 +602,7 @@ func serveSession(nc ssh.NewChannel) {
 			if err := ssh.Unmarshal(req.Payload, &p); err == nil {
 				mu.Lock()
 				term, winCols, winRows = p.Term, uint16(p.Cols), uint16(p.Rows)
+				wantPTY = true
 				mu.Unlock()
 			}
 			if req.WantReply {
