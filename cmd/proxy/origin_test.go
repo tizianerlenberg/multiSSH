@@ -145,10 +145,10 @@ func TestCertOriginReadsEveryShape(t *testing.T) {
 func TestRegistryListsOfflineSignedFirst(t *testing.T) {
 	reg := newRegistry()
 	a, b, c, d := &fakeConn{}, &fakeConn{}, &fakeConn{}, &fakeConn{}
-	reg.add("aaa.aaaa", a, "SHA256:a", 1, "", "", "password:office")
-	reg.add("bbb.bbbb", b, "SHA256:b", 1, "", "", "")
-	reg.add("zzz.zzzz", c, "SHA256:c", 1, "", "", "offline")
-	reg.add("ccc.cccc", d, "SHA256:d", 1, "", "", "offline")
+	reg.add("aaa.aaaa", &registration{conn: a, fp: "SHA256:a", proto: 1, origin: "password:office"})
+	reg.add("bbb.bbbb", &registration{conn: b, fp: "SHA256:b", proto: 1})
+	reg.add("zzz.zzzz", &registration{conn: c, fp: "SHA256:c", proto: 1, origin: "offline"})
+	reg.add("ccc.cccc", &registration{conn: d, fp: "SHA256:d", proto: 1, origin: "offline"})
 
 	var got []string
 	for _, t := range reg.listing() {

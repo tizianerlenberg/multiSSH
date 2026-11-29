@@ -314,6 +314,11 @@ The routing and identity boundaries:
   including the user key fingerprint and any escaped destination. An
   unauthorized key cannot open an agent connection. Disabling forwarding
   rejects the channel with `administratively prohibited`
+- each agent connection allows eight pending tunnel opens across both names.
+  An open times out for the user after ten seconds and keeps its slot until it
+  finishes. The proxy closes the agent connection when two timed-out opens
+  are still pending, so the agent can reconnect. A late channel reply is
+  closed if the user has already received a timeout
 - an unregistered label is rejected; subsystems on the proxy are refused, and an
   `exec` runs nothing: `find` and `config` only format the listing, anything
   else gets usage and a non-zero status

@@ -200,6 +200,7 @@ func realClientHost(r *http.Request, trusted []*net.IPNet) string {
 // user rather than kept in the log.
 type registration struct {
 	conn     ssh.Conn
+	tunnels  tunnelOpener
 	fp       string
 	proto    int
 	build    string
@@ -223,13 +224,13 @@ type target struct {
 // its canonical name always, and under its friendly name when it holds one.
 type registry struct {
 	mu sync.RWMutex
-	m  map[string]registration
+	m  map[string]*registration
 }
 
 // stdLogf exists so enroll.go can log without a second import alias.
 func stdLogf(format string, args ...any) { log.Printf(format, args...) }
 
-func newRegistry() *registry { return &registry{m: make(map[string]registration)} }
+func newRegistry() *registry { return &registry{m: make(map[string]*registration)} }
 
 // add claims name for conn.
 //
@@ -238,17 +239,17 @@ func newRegistry() *registry { return &registry{m: make(map[string]registration)
 // connection must win. A *different* key claiming a name that is already taken
 // is refused. Allowing it to evict instead would let two machines kick each
 // other off forever, leaving neither reliably reachable.
-func (r *registry) add(name string, conn ssh.Conn, fp string, proto int, build, platform, origin string) error {
+func (r *registry) add(name string, entry *registration) error {
 	r.mu.Lock()
 	old, existed := r.m[name]
-	if existed && old.fp != fp {
+	if existed && old.fp != entry.fp {
 		r.mu.Unlock()
 		return fmt.Errorf("%q is held by a different machine (%s)", name, old.fp)
 	}
-	r.m[name] = registration{conn: conn, fp: fp, proto: proto, build: build, platform: platform, origin: origin}
+	r.m[name] = entry
 	r.mu.Unlock()
 
-	if existed && old.conn != conn {
+	if existed && old.conn != entry.conn {
 		log.Printf("registry: replacing stale registration for %q", name)
 		old.conn.Close()
 	}
@@ -265,11 +266,10 @@ func (r *registry) remove(name string, conn ssh.Conn) {
 	}
 }
 
-func (r *registry) get(name string) (ssh.Conn, bool) {
+func (r *registry) get(name string) *registration {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	c, ok := r.m[name]
-	return c.conn, ok
+	return r.m[name]
 }
 
 // listing pairs each canonical name with the friendly name pointing at the
@@ -1133,7 +1133,8 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 
 	// The canonical name is derived from the agent's own host key, so a clash
 	// here means someone ground a key or replayed a certificate. Refuse.
-	if err := reg.add(canonical, conn, fp, proto, build, platform, origin); err != nil {
+	entry := &registration{conn: conn, fp: fp, proto: proto, build: build, platform: platform, origin: origin}
+	if err := reg.add(canonical, entry); err != nil {
 		log.Printf("REFUSING agent from %s: %v; arriving key %s", conn.RemoteAddr(), err, fp)
 		conn.Close()
 		return
@@ -1149,7 +1150,7 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 			log.Printf("agent %q wanted the name %q, which belongs to another machine; "+
 				"it is reachable canonically only", canonical, friendly)
 		default:
-			if err := reg.add(friendly, conn, fp, proto, build, platform, origin); err != nil {
+			if err := reg.add(friendly, entry); err != nil {
 				log.Printf("agent %q could not take %q: %v", canonical, friendly, err)
 			} else {
 				names = append(names, friendly)
@@ -1377,37 +1378,6 @@ func buildState(build string, current map[string]bool, know bool) string {
 	}
 }
 
-// openTunnel asks the agent for a channel, giving up rather than blocking on
-// an agent whose connection is half-open and not yet known to be dead.
-func openTunnel(agent ssh.Conn) (ssh.Channel, <-chan *ssh.Request, error) {
-	type result struct {
-		ch   ssh.Channel
-		reqs <-chan *ssh.Request
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		ch, reqs, err := agent.OpenChannel(sshx.TunnelChannelType, sshx.MarshalTunnelRequest())
-		done <- result{ch, reqs, err}
-	}()
-
-	select {
-	case r := <-done:
-		if r.err != nil {
-			return nil, nil, fmt.Errorf("agent refused tunnel: %w", r.err)
-		}
-		return r.ch, r.reqs, nil
-	case <-time.After(tunnelOpenTimeout):
-		// If it lands after we gave up, discard it rather than leak a channel.
-		go func() {
-			if r := <-done; r.err == nil {
-				r.ch.Close()
-			}
-		}()
-		return nil, nil, fmt.Errorf("agent did not answer within %s", tunnelOpenTimeout)
-	}
-}
-
 // serveJump routes `ssh -J proxy user@label` to the registered agent.
 func serveJump(reg *registry, conn *ssh.ServerConn, nc ssh.NewChannel) {
 	var d sshx.DirectTCPIP
@@ -1418,14 +1388,14 @@ func serveJump(reg *registry, conn *ssh.ServerConn, nc ssh.NewChannel) {
 
 	// Registry lookup only. DestHost is never dialled and DestPort is ignored,
 	// so `ssh -L` cannot reach anything the proxy can reach.
-	agent, ok := reg.get(d.DestHost)
-	if !ok {
+	agent := reg.get(d.DestHost)
+	if agent == nil {
 		log.Printf("  user %q -> %q: no such target", conn.User(), d.DestHost)
 		nc.Reject(ssh.ConnectionFailed, "no such target")
 		return
 	}
 
-	tunnel, tReqs, err := openTunnel(agent)
+	tunnel, tReqs, err := agent.tunnels.open(agent.conn, tunnelOpenTimeout)
 	if err != nil {
 		log.Printf("  user %q -> %q: %v", conn.User(), d.DestHost, err)
 		nc.Reject(ssh.ConnectionFailed, "target unreachable")
