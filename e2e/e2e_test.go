@@ -314,7 +314,7 @@ func (f *fixture) dialProxy() *ssh.Client {
 }
 
 // shellListing runs a plain `ssh proxy`, which serves its output on a shell
-// request rather than an exec -- exec is refused there on purpose.
+// request; an exec is read as one of the commands in cmd/proxy/commands.go.
 func (f *fixture) shellListing(c *ssh.Client) string {
 	f.t.Helper()
 	sess, err := c.NewSession()
@@ -477,9 +477,10 @@ func TestProxyForwardsNowhereButRegisteredTargets(t *testing.T) {
 	}
 }
 
-// The proxy is not a shell host. It serves a listing and nothing else, so that
-// a user key is authority to reach targets and never authority on the proxy
-// itself.
+// The proxy is not a shell host. It serves a listing, and a few commands that
+// only format that listing, so that a user key is authority to reach targets
+// and never authority on the proxy itself. An arbitrary command is answered
+// with usage and a failing status, never run.
 func TestProxyRefusesEverythingButListingAndJump(t *testing.T) {
 	f := setup(t)
 	f.startProxy()

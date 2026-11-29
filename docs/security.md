@@ -180,7 +180,13 @@ The routing and identity boundaries:
   host is never dialled and the client-supplied port is ignored. This matters:
   `-L` and `-J` are byte-identical on the wire, so that lookup *is* the
   security boundary, not merely routing
-- an unregistered label is rejected; `exec` and non-`sftp` subsystems are refused
+- an unregistered label is rejected; subsystems on the proxy are refused, and an
+  `exec` runs nothing: `find` and `config` only format the listing, anything
+  else gets usage and a non-zero status
+- a target name, platform or user name that could inject into the output of
+  `find` or `config` (a newline, whitespace, a control character, a leading
+  dash) is left out rather than printed, so the generated `~/.ssh/config`
+  carries only directives the proxy wrote
 - a reconnecting agent cannot be deregistered by the ghost connection it
   replaced
 - the proxy survives being destroyed: with only `proxy_ca_key` restored and a
