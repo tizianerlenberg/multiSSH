@@ -153,13 +153,15 @@ func TestSecurityKeySignatures(t *testing.T) {
 				{"verification alone", "no-touch-required,verify-required " + line, 0x04, ""},
 				{"verification still required", "verify-required,no-touch-required " + line, 0, "requires user verification"},
 				{"first matching entry", line + "no-touch-required " + line, 0, "requires user presence"},
+				{"unsupported option", `namespaces="file" ` + line, 0x01, "absent from agent_authorized_keys"},
+				{"unsupported option on a duplicate", line + "restrict " + line, 0x01, "absent from agent_authorized_keys"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					path := filepath.Join(t.TempDir(), "agent_authorized_keys")
 					if err := os.WriteFile(path, []byte(tc.keys), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					allowed, err := sshx.LoadAuthorizedKeyOptions(path)
+					allowed, _, err := sshx.LoadAuthorizedKeyOptions(path, sshx.ReleaseOptions)
 					if err != nil {
 						t.Fatal(err)
 					}

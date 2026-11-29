@@ -514,9 +514,12 @@ func main() {
 	// not cost every agent its connection, which a restart would.
 	var users atomic.Pointer[map[string]bool]
 	loadUsers := func() (int, error) {
-		u, err := sshx.LoadAuthorizedKeys(*usersFile)
+		u, refused, err := sshx.LoadAuthorizedKeys(*usersFile)
 		if err != nil {
 			return 0, err
+		}
+		for _, r := range refused {
+			log.Printf("users: %s: %s", *usersFile, r)
 		}
 		users.Store(&u)
 		return len(u), nil

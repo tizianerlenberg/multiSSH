@@ -34,6 +34,12 @@ PROXY=$1; KEYSFILE=$2; shift 2
 
 [ -f "$KEYSFILE" ] || { echo "no such keys file: $KEYSFILE" >&2; exit 2; }
 
+# Lines are compared by their first two columns, and targets refuse a login key
+# whose line carries an option (see docs/security.md), so a line that does not
+# start with the key type is refused here rather than pushed.
+_bad=$(awk 'NF && $1 !~ /^#/ && $1 !~ /^(ssh|ecdsa|sk)-/ { printf "%s%s", s, NR; s = " " }' "$KEYSFILE")
+[ -z "$_bad" ] || { echo "$KEYSFILE: line(s) $_bad carry options or are not keys; login keys take no options" >&2; exit 2; }
+
 ASSUME_YES=${MULTISSH_YES:-}
 NAMES=
 for arg in "$@"; do

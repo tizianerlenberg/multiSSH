@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -104,9 +105,12 @@ func (s releaseSource) candidate(ctx context.Context, channel, platform, keys, e
 	if err != nil {
 		return m, "", err
 	}
-	allowed, err := sshx.LoadAuthorizedKeyOptions(keys)
+	allowed, refused, err := sshx.LoadAuthorizedKeyOptions(keys, sshx.ReleaseOptions)
 	if err != nil {
 		return m, "", err
+	}
+	for _, r := range refused {
+		log.Printf("update: release keys: %s: %s", keys, r)
 	}
 	if err := release.Verify(manifest, signature, allowed); err != nil {
 		return m, "", err

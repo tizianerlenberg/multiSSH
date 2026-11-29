@@ -205,6 +205,9 @@ presence, typically a touch. Add `no-touch-required` to the key's line in
 `verify-required` to require user verification, such as a PIN, even if
 `no-touch-required` is also set. If the same key appears on multiple lines,
 the agent uses the first matching line's options for release verification.
+Any other option on the key's line makes it unusable for releases, and
+`verify-required` also makes it unusable for login; see
+[authorized_keys options](security.md#authorized_keys-options).
 
 ```bash
 sh deploy/release.sh beta 101 ~/.ssh/release-key proxy-admin
