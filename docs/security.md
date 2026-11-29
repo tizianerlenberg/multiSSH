@@ -244,6 +244,11 @@ connections that are already established**, so revoking does not wait for the
 machine to reconnect, and does not mean restarting the proxy and killing every
 other session.
 
+`-revoke` and `-unrevoke` serialize updates using `revoked_keys.lock` beside the
+list (or the path from `-revoked` with `.lock` appended). Keep the lock file in
+place so every writer uses the same lock. Use the CLI for changes to a live list.
+`-list-revoked` and the running proxy read snapshots without taking the lock.
+
 ⚠️ **`revoked_keys` is the one file that is not advisory.** `friendly_labels`
 and `last_seen` cost you a convenient name or some history; losing *this* one
 silently un-revokes every entry. Back it up with `proxy_ca_key`. The file says
@@ -319,7 +324,8 @@ first of them:
 - a build file whose name is not `<os>-<arch>` never reaches the rendered
   installer
 - the revocation list, passwords and host key are written atomically; a
-  malformed revocation line fails closed
+  malformed revocation line fails closed; concurrent revocation commands
+  preserve one another's changes
 - a revoked agent cannot register, and un-revoking lets it back in; a revoked
   host key cannot enrol either
 - failed ssh handshakes are counted per source and refused past a threshold

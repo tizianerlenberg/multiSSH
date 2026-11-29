@@ -59,7 +59,14 @@ let
         # can log in yet, while agents can already connect.
         "[ -e users_authorized_keys ] || : > users_authorized_keys"
     }
-    ${lib.optionalString declaredRevoked "place revoked_keys"}
+    ${lib.optionalString declaredRevoked ''
+      (
+          umask 077
+          exec 9>>"${declaredDir}/revoked_keys.lock"
+          ${pkgs.util-linux}/bin/flock -x 9
+          place revoked_keys
+      )
+    ''}
   '';
 
   flag = name: value: lib.optionals (value != null) [ "-${name}=${toString value}" ];
