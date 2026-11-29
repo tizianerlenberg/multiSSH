@@ -31,9 +31,18 @@ up the new binary. There is no window in which the machine has neither.
 The outgoing binary is kept as `.prev`, so `--rollback` works, over the tunnel,
 without the proxy.
 
-Separately: the saved `manage.sh --update` could never update anything. The
-proxy generates the installer per request with its current version baked in;
-the saved copy froze that value and compared it against the manifest, which was
-written from the same value. Always equal, so it reported `already current`
-forever. It now asks the proxy for the script it is serving now — which it had
-to reach anyway to download a binary from.
+## How signed updates recover from a failed start
+
+On Linux and macOS, the agent's service process supervises its registration
+worker. The supervisor verifies and stages the candidate beside the installed
+binary, stops the old worker, and starts the candidate as a trial. It keeps
+the installed path bootable during the trial and watches a private pipe for
+the candidate's first successful registration. A failed start, timeout or
+interrupted trial therefore leaves the previous binary ready to start. On
+success, the supervisor saves the outgoing binary as `.prev` and renames the
+candidate into place. It then re-executes the service process in place so
+the supervisor also runs the updated build.
+
+The proxy answers the existing SSH keepalive after inserting the agent into
+its registry. The agent uses the reply to confirm registration. Releases ride
+separate HTTP endpoints, with no change to the SSH wire format.

@@ -93,7 +93,7 @@ what the thing is.
 
 ### The pieces, and what talks to what
 
-Three machines, two programs, and six channels between them. Everything the
+Three machines and two programs. Everything the
 proxy serves over HTTP rides the same listener the agents connect to, which is
 bound to loopback and fronted by TLS; the user-facing SSH port is separate and
 does not go through it.
@@ -107,7 +107,7 @@ flowchart TB
 
     subgraph host["proxy host — the only public IP"]
         RP["TLS reverse proxy<br/>(Caddy, or none)"]
-        P["<b>multissh-proxy</b><br/>· user SSH listener<br/>· agent WebSocket listener<br/>· HTTP: installers, /dist, /enroll<br/>· certificate authority<br/>· registry: label → live connection"]
+        P["<b>multissh-proxy</b><br/>· user SSH listener<br/>· agent WebSocket listener<br/>· HTTP: installers, /dist, /enroll, /releases<br/>· certificate authority<br/>· registry: label → live connection"]
     end
 
     subgraph tgt["target — zero open ports"]
@@ -118,6 +118,7 @@ flowchart TB
     SSH -->|"① ssh -J proxy you@target"| P
     AG ==>|"② wss://…/agent<br/>dialled OUT, held open"| RP
     AG -->|"③ POST /enroll, once at install"| RP
+    AG -->|"⑦ GET /releases: signed updates"| RP
     RP --> P
     P -.->|"④ tunnel channel, opened back down ②"| AG
     AG --> EM
@@ -132,12 +133,13 @@ flowchart TB
 | ③ | agent → proxy | enrolment: the target gets an identity certificate signed by the CA | once, at install |
 | ④ | proxy → agent | a new channel *inside* ②, spliced onto ① | per connection |
 | ⑤ | you → proxy host | the proxy binary and the agent builds it serves | when you deploy |
-| ⑥ | you → agent | a new agent binary, end-to-end through ① and ④ | when you update |
+| ⑥ | you → agent | an operator-pushed agent binary, end-to-end through ① and ④ | during a manual rollout |
+| ⑦ | agent → proxy | a signed agent release | after registration and periodically on Linux and macOS |
 
 Note which arrows never exist: nothing ever dials the target, and the proxy
-never dials anything at all. ⑥ is worth a second look — an update travels to the
-target through the tunnel the target itself opened, encrypted to its host key,
-so the proxy relays bytes it cannot alter.
+never dials anything at all. In ⑥ the binary travels through the tunnel
+encrypted to the target's host key. In ⑦ the agent verifies the release
+against its local login keys before running it.
 
 ### Why the label is not an address
 
@@ -226,6 +228,13 @@ On first run it generates an identity key and a host key. It then needs the
 certificate issued by the proxy, the proxy's CA public key, and an
 `agent_authorized_keys` holding the key you will log in with. It refuses to
 start if its certificate does not match its own host key.
+
+Linux and macOS agents check for signed releases after registration and about
+every six hours. The default channel is `stable`. Set `-update-channel=beta`
+to opt in or `-self-update=false` to disable checks. The agent verifies the
+manifest with its own `agent_authorized_keys` and keeps the previous binary
+if the candidate fails to register. See [updating agents](docs/operations.md#updating-agents)
+for publishing, installer options, and the Windows update procedure.
 
 ### Connecting
 

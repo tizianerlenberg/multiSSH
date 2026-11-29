@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -67,46 +68,49 @@ func TestDownloadBinaryNeverStopsTheServiceFirst(t *testing.T) {
 	}
 }
 
-// The update path must restart, not start: svc_start on a running unit is a
-// no-op under systemd, so the machine would keep running the old binary while
-// reporting success.
-func TestUpdateRestartsRatherThanStarts(t *testing.T) {
-	script := installerSource(t)
-	body := section(t, script, `^if \[ "\$MODE" = update \]; then`, `^fi`)
-
-	if !strings.Contains(body, "svc_restart") {
-		t.Error("the update path does not call svc_restart; the new binary would sit unused until something else restarted the agent")
+// Exercise both manual paths with local service and network shims.
+func TestUnixManageUpdate(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("test uses a systemctl shim")
 	}
-	if strings.Contains(body, "svc_start") {
-		t.Error("the update path calls svc_start, which does nothing to an already-running unit")
+	dir := t.TempDir()
+	write := func(name, data string, mode os.FileMode) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(data), mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
 	}
-}
-
-// Regression. `manage.sh --update` compared the manifest's recorded version
-// against the version baked into its own copy at install time. Those are set
-// from the same value, so they were always equal and the command printed
-// "already current" forever -- while being the documented way to update.
-func TestSavedScriptRefetchesBeforeComparingVersions(t *testing.T) {
-	script := installerSource(t)
-
-	if !strings.Contains(script, "MULTISSH_NO_REFETCH") {
-		t.Fatal("nothing re-fetches the installer; a saved copy can only ever compare its own frozen version against the manifest it wrote, and will always report 'already current'")
+	bin := write("multissh-agent", "old", 0o755)
+	write("manifest", "M_BIN='"+bin+"'\nM_STATE='"+dir+"'\nM_SCOPE=user\nM_VERSION=old\n", 0o600)
+	manage := write("manage.sh", "old proxy-trusting management script", 0o700)
+	pushed := write("pushed.sh", installShTemplate, 0o700)
+	write("systemctl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$LOG\"\n", 0o700)
+	for _, name := range []string{"curl", "wget"} {
+		write(name, "#!/bin/sh\necho network >> \"$LOG\"\nexit 1\n", 0o700)
 	}
-
-	refetch := section(t, script, `if \[ "\$MODE" = update \] && \[ -z "\$\{MULTISSH_NO_REFETCH:-\}" \] &&`, `^fi`)
-	if !strings.Contains(refetch, "$BASE_URL/install.sh") {
-		t.Error("the re-fetch does not ask the proxy for the current script")
-	}
-	// The handed-over copy must be told where this install actually lives, or
-	// it falls back to defaults and reports that nothing is installed.
-	for _, pass := range []string{"MULTISSH_STATE_DIR", "MULTISSH_PREFIX"} {
-		if !strings.Contains(refetch, pass) {
-			t.Errorf("the re-fetched script is not told %s, so a non-default install would not be found", pass)
+	log := filepath.Join(dir, "log")
+	t.Setenv("LOG", log)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MULTISSH_STATE_DIR", dir)
+	t.Setenv("MULTISSH_UPDATE_FROM", write("next", "operator build", 0o700))
+	run := func(script string) {
+		t.Helper()
+		if out, err := exec.Command("sh", script, "--update", "-y").CombinedOutput(); err != nil {
+			t.Fatalf("update: %v\n%s", err, out)
 		}
 	}
-	// And it must not recurse: the fresh copy has to skip this block.
-	if !strings.Contains(refetch, "MULTISSH_NO_REFETCH=1") {
-		t.Error("the re-fetched script is not marked, so it would re-fetch again forever")
+	run(pushed)
+	t.Setenv("MULTISSH_UPDATE_FROM", "")
+	run(manage)
+	for path, want := range map[string]string{
+		manage: installShTemplate, bin: "operator build", bin + ".prev": "old",
+		log: "--user restart multissh-agent\n--user restart multissh-agent\n",
+	} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Errorf("unexpected contents at %s: %v", path, err)
+		}
 	}
 }
 
@@ -276,7 +280,7 @@ func TestDistributorBuilds(t *testing.T) {
 	}
 	d := newDistributor(dir)
 
-	if !d.serving() {
+	if len(d.builds()) == 0 {
 		t.Fatal("a directory with builds reports as serving nothing")
 	}
 	builds := d.builds()
@@ -300,7 +304,7 @@ func TestDistributorBuilds(t *testing.T) {
 	}
 
 	empty := newDistributor(t.TempDir())
-	if empty.serving() {
+	if len(empty.builds()) != 0 {
 		t.Error("an empty directory reports as serving builds")
 	}
 }
@@ -1004,25 +1008,6 @@ func TestPowerShellReplacesTheStateDirAcl(t *testing.T) {
 	}
 }
 
-// The pushed-update path must not touch the proxy: download_binary installs a
-// local file, and the re-fetch of the installer from the proxy is skipped, so
-// no proxy-supplied code runs.
-func TestPushedUpdateSkipsTheProxy(t *testing.T) {
-	s := installerSource(t)
-
-	body := section(t, s, `^download_binary\(\) \{`, `^\}`)
-	if !strings.Contains(body, "MULTISSH_UPDATE_FROM") {
-		t.Error("download_binary has no pushed-binary branch; an update cannot avoid the proxy")
-	}
-	if !strings.Contains(body, `fetch "$BASE_URL/dist/$PLATFORM"`) {
-		t.Error("the proxy-fetch branch is gone; the non-pushed path still needs it")
-	}
-	// The installer re-fetch is guarded so it never runs on the pushed path.
-	if !strings.Contains(s, `[ -z "${MULTISSH_UPDATE_FROM:-}" ]`) {
-		t.Error("a pushed update could still re-fetch proxy-supplied install.sh")
-	}
-}
-
 // update-agents.sh pushes the binary over sftp for POSIX targets and installs
 // it with MULTISSH_UPDATE_FROM, and keeps Windows on the old proxy-fetch path
 // until the pushed one is proven on real hardware.
@@ -1057,70 +1042,5 @@ func TestUpdateAgentsPushesRatherThanFetches(t *testing.T) {
 	// PTY, which would corrupt the bytes.
 	if !strings.Contains(s, "no PTY to corrupt") {
 		t.Error("the rationale for sftp over exec is gone; a refactor may have reintroduced PTY transfer")
-	}
-}
-
-// Regression. The saved manage.sh carries VERSION and HASHES frozen in as
-// literals from the moment it was written, and only the install path ever
-// wrote it -- so every update replaced the binary and the manifest while
-// leaving that copy at its install-time values. Verified directly against
-// them, a later build can only fail: "checksum mismatch: expected ..., got
-// ...", where "got" is the correct binary and "expected" is a hash from
-// whenever the agent was first installed.
-//
-// install.ps1 had refreshed its own saved copy on update all along; this is
-// the POSIX side catching up, the same asymmetry as the fail-closed hash check.
-func TestSavedScriptIsRefreshedOnUpdate(t *testing.T) {
-	script := installerSource(t)
-
-	if !strings.Contains(script, "save_manage_copy()") {
-		t.Fatal("nothing refreshes the saved copy; its frozen VERSION and HASHES can only drift further from what the proxy serves")
-	}
-
-	body := section(t, script, `^if \[ "\$MODE" = update \]; then`, `^fi`)
-	saved := strings.Index(body, "save_manage_copy")
-	restart := strings.Index(body, "svc_restart")
-	if saved < 0 {
-		t.Error("the update path does not refresh the saved copy, so it stays at its install-time version forever")
-	} else if restart >= 0 && saved > restart {
-		// Driven over the agent's own tunnel, the restart tears down the cgroup
-		// this script runs in. Anything after it may simply not happen.
-		t.Error("the saved copy is refreshed after svc_restart; the restart can kill the script before it gets there")
-	}
-
-	// Scoped to the update block first: download_binary tests the same variable
-	// higher up, and an unanchored search finds that one instead and asserts
-	// nothing.
-	pushed := section(t, withoutComments(body), `^    if \[ -n "\$\{MULTISSH_UPDATE_FROM:-\}" \]; then`, `^    fi`)
-	if strings.Contains(pushed, "save_manage_copy") {
-		t.Error("the pushed path writes the saved copy, but all it has to write is the operator's raw template")
-	}
-}
-
-// Regression, found by running the sweep rather than by reading it. Pushing the
-// installer meant the script executing on the target was the one from the
-// operator's checkout -- still carrying __BASE_URL__, __CA__, __VERSION__ and
-// __HASHES__, which the proxy substitutes only as it serves the file. Saving
-// that over the agent's manage.sh left a copy that could not re-fetch, check
-// the authority, or uninstall against the right proxy: a worse outcome than the
-// staleness being fixed, and silent.
-func TestTheSavedCopyIsNeverAnUnsubstitutedTemplate(t *testing.T) {
-	body := section(t, installerSource(t), `^save_manage_copy\(\) \{`, `^\}`)
-
-	// Written as "BASE_URL must be a real URL", not as a search for the
-	// placeholder: the substitution rewrites that token everywhere in the file,
-	// so naming it here would turn this guard into a check for the proxy's own
-	// URL and invert what it does.
-	if strings.Contains(body, "__BASE_URL__") {
-		t.Error("save_manage_copy names the placeholder, which the substitution rewrites; the guard would then reject substituted scripts and accept nothing")
-	}
-	if !strings.Contains(body, `grep -q "^BASE_URL='https\?://"`) {
-		t.Error("save_manage_copy does not require a substituted BASE_URL, so a pushed template would be saved verbatim")
-	}
-	// The check has to come before the copy, or it is decoration.
-	guard := strings.Index(body, "BASE_URL='https")
-	write := strings.Index(body, `cp "$_src"`)
-	if guard >= 0 && write >= 0 && guard > write {
-		t.Error("the template check runs after the copy has already been written")
 	}
 }

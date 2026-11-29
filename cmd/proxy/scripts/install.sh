@@ -22,6 +22,8 @@ ENROL='__ENROL__'
 MODE=install
 REENROLL=
 NO_TCP_FORWARDING=
+NO_SELF_UPDATE=
+UPDATE_CHANNEL=
 ASSUME_YES=${MULTISSH_YES:-}
 
 for arg in "$@"; do
@@ -32,18 +34,22 @@ for arg in "$@"; do
         -y|--yes)    ASSUME_YES=1 ;;
         --reenroll)  REENROLL=1 ;;
         --no-tcp-forwarding) NO_TCP_FORWARDING=1 ;;
+        --no-self-update) NO_SELF_UPDATE=1 ;;
+        --update-channel=stable|--update-channel=beta) UPDATE_CHANNEL=${arg#*=} ;;
         -h|--help)
             cat <<EOF
 multiSSH agent installer
 
   sh install.sh              install and enrol this machine
-  sh install.sh --update     replace the binary, keep keys and certificate
+  sh install.sh --update     restart the agent and check for a signed release
   sh install.sh --rollback   go back to the previous binary
   sh install.sh --uninstall  stop and remove everything
 
   -y, --yes                  accept defaults, do not prompt
       --reenroll             force a fresh enrolment over an existing install
       --no-tcp-forwarding    disable TCP forwarding when enrolling an agent
+      --no-self-update       disable signed self-updates when enrolling an agent
+      --update-channel=beta  opt in to beta signed releases (default stable)
 
 Piped from curl, pass options after '--':
   curl -fsSL $BASE_URL/install.sh | sudo sh -s -- --uninstall
@@ -58,6 +64,11 @@ done
 
 if [ -n "$NO_TCP_FORWARDING" ] && [ "$MODE" != install ]; then
     echo "--no-tcp-forwarding is only available when enrolling an agent" >&2
+    exit 2
+fi
+
+if [ -n "$NO_SELF_UPDATE$UPDATE_CHANNEL" ] && [ "$MODE" != install ]; then
+    echo "update settings are only available when enrolling an agent" >&2
     exit 2
 fi
 
@@ -267,50 +278,21 @@ set_manifest_version() {
         mv "$MANIFEST.tmp" "$MANIFEST"
 }
 
-# save_manage_copy keeps $STATE/manage.sh in step with the script running now.
-#
-# The saved copy carries VERSION and HASHES frozen in as literals at the moment
-# it was written. Updating only ever replaced the binary and the manifest, so
-# that copy stayed at its install-time values forever, and the hashes it checks
-# a download against drifted further from what the proxy serves with every
-# release. Verified against them directly it can only fail, which is what
-# "checksum mismatch: expected ..., got ..." was: not a corrupted download, a
-# script comparing this month's binary to last month's hash.
-#
-# Refreshing it here is what makes an update converge instead of accumulating
-# that drift. --allow-fetch is for the paths that already talk to the proxy;
-# the pushed path must not, so it omits the flag and simply skips the refresh
-# when there is no local file to copy from.
-save_manage_copy() { # save_manage_copy [--allow-fetch]
+# During bootstrap this script may be piped to sh. In that case save a
+# copy from the same origin. Pushed updates already have the local script
+# and use that copy. Management commands read their paths from the manifest.
+save_manage_copy() {
     _dest="$STATE/manage.sh"
-    _src=
-    # Copying a file onto itself fails, and running the saved copy in place is
-    # the ordinary case for --update.
-    if [ -n "${SCRIPT_SELF:-}" ] && [ -f "$SCRIPT_SELF" ] && [ "$SCRIPT_SELF" != "$_dest" ]; then
-        _src=$SCRIPT_SELF
+    if [ "${SCRIPT_SELF:-}" = "$_dest" ]; then
+        return
     fi
-    # Only ever save a script the proxy has already filled in. It substitutes
-    # BASE_URL, CA_KEY, VERSION and HASHES as it serves this file; the copy in
-    # the repository still holds the placeholders, and an operator-pushed
-    # installer is exactly that copy. Saving it would leave the agent with a
-    # manage.sh that cannot re-fetch, cannot check the authority and cannot
-    # uninstall against the right proxy: worse than the staleness being fixed,
-    # and silent.
-    #
-    # Asserted as "BASE_URL is a real URL" rather than by naming the
-    # placeholder. The substitution rewrites every occurrence of that token in
-    # the file, this function included, so a check written the obvious way round
-    # would be edited into checking for the proxy's own URL and would then
-    # reject exactly the scripts it is meant to accept.
-    if [ -n "$_src" ] && ! grep -q "^BASE_URL='https\?://" "$_src" 2>/dev/null; then
-        _src=
+    if [ -n "${SCRIPT_SELF:-}" ]; then
+        cp "$SCRIPT_SELF" "$_dest.tmp" || die "could not save the local management script"
+    else
+        fetch "$BASE_URL/install.sh" "$_dest.tmp" || return 0
     fi
-    if [ -n "$_src" ]; then
-        cp "$_src" "$_dest.tmp" && mv "$_dest.tmp" "$_dest"
-    elif [ "${1:-}" = --allow-fetch ]; then
-        fetch "$BASE_URL/install.sh" "$_dest" || true
-    fi
-    chmod 0700 "$_dest" 2>/dev/null || true
+    chmod 0700 "$_dest.tmp"
+    mv "$_dest.tmp" "$_dest"
 }
 
 # ---------------------------------------------------------------- uninstall
@@ -332,7 +314,7 @@ if [ "$MODE" = uninstall ]; then
     # removal first means that kill lands after the work is finished rather
     # than halfway through it. Unlinking files that are open or running is
     # fine on Unix -- this script included.
-    rm -f "$BIN" "$BIN.prev" "$BIN.new"
+    rm -f "$BIN" "$BIN.prev" "$BIN.new" "$BIN.release-floor" "$BIN.update-lock"
     rm -rf "$STATE"
     case "$OS-$SCOPE" in
         linux-system) rm -f /etc/systemd/system/multissh-agent.service ;;
@@ -353,6 +335,7 @@ fi
 # the old certificate valid and the old name occupied.
 if [ "$MODE" = install ] && [ -f "$MANIFEST" ] && [ -z "$REENROLL" ]; then
     [ -z "$NO_TCP_FORWARDING" ] || die "set -allow-tcp-forwarding=false in the existing service arguments"
+    [ -z "$NO_SELF_UPDATE$UPDATE_CHANNEL" ] || die "set -self-update or -update-channel in the existing service arguments"
     echo "already installed here (${M_CANONICAL:-unknown}); updating instead."
     echo "pass --reenroll to discard that identity and enrol afresh."
     MODE=update
@@ -462,67 +445,23 @@ if [ "$MODE" = rollback ]; then
     exit 0
 fi
 
-# The saved copy of this script has the proxy's version frozen into it from
-# install time, and the manifest records that same value -- so comparing the
-# two here would always say "already current" and the agent could never be
-# updated by the very command documented for updating it. Ask the proxy for
-# the script it is serving now and hand over to that.
-#
-# The proxy has to be reachable to download a binary from in any case, so this
-# costs nothing that was not already required.
-# Not on the pushed path: re-fetching the installer from the proxy would run
-# proxy-supplied code, and the whole point of a pushed update is that none does.
-if [ "$MODE" = update ] && [ -z "${MULTISSH_NO_REFETCH:-}" ] && [ -z "${MULTISSH_UPDATE_FROM:-}" ]; then
-    [ -f "$MANIFEST" ] || die "nothing installed here (no $MANIFEST)"
-    FRESH="$STATE/install.fetched.sh"
-    if fetch "$BASE_URL/install.sh" "$FRESH"; then
-        MULTISSH_NO_REFETCH=1
-        MULTISSH_STATE_DIR=$STATE
-        MULTISSH_PREFIX=$(dirname "$BIN")
-        export MULTISSH_NO_REFETCH MULTISSH_STATE_DIR MULTISSH_PREFIX
-        sh "$FRESH" --update ${ASSUME_YES:+-y}
-        rc=$?
-        rm -f "$FRESH"
-        exit $rc
-    fi
-    rm -f "$FRESH"
-    echo "could not reach $BASE_URL; continuing with this copy" >&2
-fi
-
 if [ "$MODE" = update ]; then
     [ -f "$MANIFEST" ] || die "nothing installed here (no $MANIFEST)"
 
     if [ -n "${MULTISSH_UPDATE_FROM:-}" ]; then
-        # Trusted, operator-pushed binary. Install it whatever version it is --
-        # the workstation decided, not a version string a proxy handed us -- and
-        # record a version derived from the file itself so the listing is honest.
+        # Explicit workstation push over an authenticated tunnel, also used
+        # to migrate existing installs and their saved management scripts.
+        [ -n "${SCRIPT_SELF:-}" ] || die "run the workstation's local installer from a file"
         NEWVER=$(sha256_of "$MULTISSH_UPDATE_FROM" | cut -c1-12)
         [ -n "$NEWVER" ] || NEWVER=pushed
+        save_manage_copy
         download_binary
         set_manifest_version "$NEWVER"
-        # The saved copy is deliberately left as it is. What is running here is
-        # the operator's own template, placeholders and all, so there is nothing
-        # usable to replace it with -- and nothing may be fetched from the proxy
-        # on this path to fill them. It costs nothing: a pushed update no longer
-        # runs the saved copy at all, and the first --update through the proxy
-        # refreshes it. See save_manage_copy.
-        svc_restart
         echo "updated from a pushed binary ($NEWVER); keys and certificate untouched"
-        exit 0
+    else
+        echo "restarting the agent to check its configured signed release channel"
     fi
-
-    [ "$M_CA" = "$CA_KEY" ] || die "this proxy has a different authority than the one enrolled with; refusing"
-    if [ "$M_VERSION" = "$VERSION" ]; then echo "already current ($VERSION)"; exit 0; fi
-    # This path trusts the proxy: it serves the binary and the hash checked
-    # against it. To update independently of the proxy, roll out from your
-    # workstation with deploy/update-agents.sh, which pushes the binary itself.
-    download_binary
-    set_manifest_version "$VERSION"
-    # Reached via the re-fetch handover above, so this is the installer the
-    # proxy is serving now: exactly what the stale copy should become.
-    save_manage_copy --allow-fetch
     svc_restart
-    echo "updated to $VERSION; keys and certificate untouched"
     exit 0
 fi
 
@@ -596,7 +535,9 @@ unescape() { printf '%b' "$1"; }
 
 unescape "$(field certificate)"      > "$STATE/agent_identity-cert.pub"
 unescape "$(field ca)"               > "$STATE/proxy_ca.pub"
-unescape "$(field authorized_keys)"  > "$STATE/agent_authorized_keys"
+if [ ! -f "$STATE/agent_authorized_keys" ]; then
+    unescape "$(field authorized_keys)" > "$STATE/agent_authorized_keys"
+fi
 CANONICAL=$(field canonical)
 FRIENDLY=$(field friendly)
 [ -s "$STATE/agent_identity-cert.pub" ] || die "the proxy returned no certificate"
@@ -622,6 +563,12 @@ agent_args() {
         -authorized-keys "$STATE/agent_authorized_keys"
     if [ -n "$NO_TCP_FORWARDING" ]; then
         printf '%s\n' -allow-tcp-forwarding=false
+    fi
+    if [ -n "$NO_SELF_UPDATE" ]; then
+        printf '%s\n' -self-update=false
+    fi
+    if [ -n "$UPDATE_CHANNEL" ]; then
+        printf '%s\n' "-update-channel=$UPDATE_CHANNEL"
     fi
 }
 
@@ -696,7 +643,7 @@ EOF
 chmod 0600 "$MANIFEST"
 
 # Keep a copy so update and uninstall work with the proxy gone.
-save_manage_copy --allow-fetch
+save_manage_copy
 
 svc_start
 

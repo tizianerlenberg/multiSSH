@@ -813,7 +813,7 @@ func main() {
 	userSlots := newSlots(*maxUsers, "user")
 
 	go serveWebSocket(*wsAddr, *wsPath, "agent", agentCfg, agentHandler,
-		serveHealth(reg, seen, revoked, dist, *staleAfter), extra, agentSlots, trusted)
+		serveHealth(reg, seen, revoked, dist, *staleAfter), dist, extra, agentSlots, trusted)
 
 	// Unparseable is treated as unknown: the commands then say they do not
 	// know the address instead of printing a wrong one.
@@ -1014,7 +1014,7 @@ func serveHealth(reg *registry, seen *sightings, revoked *revocations, dist *dis
 		stale := seen.staleSince(time.Now().Add(-staleAfter))
 
 		outdated := 0
-		if current, know := dist.builds(), dist.serving(); know {
+		if current := dist.builds(); len(current) > 0 {
 			for _, t := range list {
 				if t.Build != "" && !current[t.Build] {
 					outdated++
@@ -1051,9 +1051,10 @@ func serveHealth(reg *registry, seen *sightings, revoked *revocations, dist *dis
 	}
 }
 
-func serveWebSocket(addr, path, kind string, cfg *ssh.ServerConfig, h connHandler, health http.HandlerFunc, extra *httpExtras, limit *slots, trusted []*net.IPNet) {
+func serveWebSocket(addr, path, kind string, cfg *ssh.ServerConfig, h connHandler, health http.HandlerFunc, dist *distributor, extra *httpExtras, limit *slots, trusted []*net.IPNet) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", health)
+	mux.HandleFunc("/releases/", dist.serveRelease)
 	if extra != nil {
 		mux.HandleFunc("/install.sh", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/x-shellscript")
@@ -1104,32 +1105,6 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 	platform := conn.Permissions.Extensions["platform"]
 	origin := conn.Permissions.Extensions["origin"]
 
-	// Answer keepalives, accept a host key report, refuse everything else --
-	// tcpip-forward included.
-	go func() {
-		for r := range reqs {
-			if r.Type == sshx.HostKeyRequestType {
-				// Believed only if it matches the name the agent is registered
-				// under. The name is derived from this very key, so a report
-				// that does not reproduce it is either a broken agent or one
-				// claiming to be a machine it is not.
-				if key := sshx.ParseHostKeyReport(r.Payload); key == nil {
-					log.Printf("agent %q sent an unreadable host key report", canonical)
-				} else if !sshx.VerifyCanonicalName(canonical, key) {
-					log.Printf("REFUSING host key from agent %q: it does not match that name", canonical)
-				} else {
-					reg.setHostFP(conn, ssh.FingerprintSHA256(key))
-				}
-				if r.WantReply {
-					r.Reply(true, nil)
-				}
-				continue
-			}
-			if r.WantReply {
-				r.Reply(r.Type == "keepalive@openssh.com", nil)
-			}
-		}
-	}()
 	// Agents are spoken to, not listened to.
 	go func() {
 		for nc := range chans {
@@ -1163,6 +1138,32 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 		}
 	}
 
+	// Answer keepalives after registration so an agent can confirm that it
+	// reached the registry. Accept host key reports and refuse everything else.
+	go func() {
+		for r := range reqs {
+			if r.Type == sshx.HostKeyRequestType {
+				// Believed only if it matches the name the agent is registered
+				// under. The name is derived from this very key, so a report
+				// that does not reproduce it is either a broken agent or one
+				// claiming to be a machine it is not.
+				if key := sshx.ParseHostKeyReport(r.Payload); key == nil {
+					log.Printf("agent %q sent an unreadable host key report", canonical)
+				} else if !sshx.VerifyCanonicalName(canonical, key) {
+					log.Printf("REFUSING host key from agent %q: it does not match that name", canonical)
+				} else {
+					reg.setHostFP(conn, ssh.FingerprintSHA256(key))
+				}
+				if r.WantReply {
+					r.Reply(true, nil)
+				}
+				continue
+			}
+			if r.WantReply {
+				r.Reply(r.Type == "keepalive@openssh.com", nil)
+			}
+		}
+	}()
 	seen.seen(canonical, origin)
 	// The fingerprint is logged on the way in, not only when something goes
 	// wrong: it is the handle -revoke takes, so it has to be obtainable from a
@@ -1265,7 +1266,7 @@ func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter 
 	defer ch.Close()
 	staleBefore := time.Now().Add(-staleAfter)
 	current := dist.builds()
-	knowBuilds := dist.serving()
+	knowBuilds := len(current) > 0
 	pty := false
 
 	for req := range reqs {

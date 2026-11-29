@@ -30,14 +30,18 @@ means such a substitution trips the usual `HOST KEY CHANGED` warning.
 A compromised proxy therefore cannot read your sessions and cannot impersonate
 a target to you — a substituted host key trips the `HOST KEY CHANGED` warning.
 
-It **can** do two things, and honesty about the second matters. It can deny
-service. And it can **push code to your machines through the update path**:
-`--update` fetches an installer from the proxy and runs it as root, with no
-signature the target checks (see [Update trust](operations.md#update-trust)). So a proxy you
-keep honest stays out of your machines; a proxy that turns hostile reaches them
-at the next update. That is inherent to a reverse jump host — the thing that
-serves the binary is trusted for it — and the way to bound it is documented
-below rather than claimed away here.
+A compromised proxy can deny access or withhold releases. Linux and macOS
+agents accept self-updates signed in the `multissh-release` SSHSIG namespace
+by a key in their own `agent_authorized_keys`. They verify the signed
+channel, platform, version and binary SHA-256, and reject versions at or
+below the local release floor. Every key in this file can already run
+commands with the agent's OS privileges. The proxy's user keys and CA play
+no role in release verification. A failed candidate leaves the previous
+binary installed and consumes its version to prevent repeated failed trials.
+
+Bootstrap and the legacy Windows update path still execute code obtained from
+the proxy. Older POSIX management scripts also trust the proxy until migrated
+via a workstation push. See [Update trust](operations.md#update-trust).
 
 ### TCP forwarding
 
@@ -293,6 +297,9 @@ first of them:
 - a revoked agent cannot register, and un-revoking lets it back in
 - failed ssh handshakes are counted per source and refused past a threshold
 - an agent below the configured protocol floor is refused, and told why
+- release verification accepts OpenSSH signatures, including both security-key
+  formats, and rejects altered manifests or signatures, other namespaces,
+  unknown keys, ineligible versions or platforms, and binary hash mismatches
 
 The operational properties:
 
@@ -304,6 +311,9 @@ The operational properties:
 - the agent's inner handshake is bounded, so a tunnel opened and left silent is
   closed rather than held
 - `authorize.sh` adds and removes login keys and refuses to push an empty set
+- a signed update registers over loopback and becomes the installed binary.
+  A candidate that cannot start leaves the known-good build installed and the
+  agent reconnects with it
 - several regressions are frozen against their original shapes, including two
   that were invisible in exactly the configuration first tested — one build
   served, one request made — and only appeared in the shape a real deployment
@@ -348,8 +358,8 @@ loopback), so set that correctly if you front it with anything else. If you
 do not need password enrolment, `-disable-enrol` removes that endpoint.
 
 What is genuinely *not* there: **no per-user access control** — any key in
-`users_authorized_keys` reaches every registered target — and the **unsigned
-update path** described under [Update trust](operations.md#update-trust).
+`users_authorized_keys` reaches every registered target — and the **legacy Windows
+and POSIX update paths** described under [Update trust](operations.md#update-trust).
 
 ---
 
@@ -363,7 +373,7 @@ update path** described under [Update trust](operations.md#update-trust).
 | 🟡 | Processes a session starts survive disconnect, on both platforms. | Deliberate on Unix, as under a normal sshd. On Windows a Job Object would fix it, but it killed the self-update halfway through and had to come out; the way back is to move the restart out of the session. |
 | 🟡 | Everyone with a user key reaches every target. No ACLs. | Fine for one operator; wrong the moment a second key is added for someone else. |
 | 🟡 | Proxy configuration is entirely flags, held in the systemd unit. | `install-proxy.sh` writes the unit once and never overwrites it, so changes are edited on the server. |
-| 🟡 | Agents are never updated automatically. | A sweep is something you run; nothing happens on its own. Deliberate — an automatic update that goes wrong takes out every machine at once. |
-| 🟡 | **The on-target `manage.sh --update` trusts the proxy** (fetches and runs an installer from it as root), and **Windows** updates this way. | The Linux/macOS workstation sweep (`update-agents.sh`) pushes the binary over the authenticated session instead, so a hostile proxy cannot inject code there. Windows and the on-box path remain proxy-trusting — see [Update trust](operations.md#update-trust). |
+| 🟡 | A stable release rolls out automatically on Linux and macOS. | Use beta to test before promotion. Automatic rollback covers builds that fail to register within three minutes. A regression that still registers needs a corrective release with a higher version. |
+| 🟡 | **Windows updates and older `manage.sh` copies trust the proxy.** | The current Linux/macOS management script triggers a signed check. Migrate older POSIX installs using the workstation sweep. Windows still downloads and runs the installer from the proxy. See [Update trust](operations.md#update-trust). |
 | 🟡 | Revocation is **per-proxy**: `-revoke` on the primary does not reach a standby, which enforces its own list. | Matters only if you run standbys. Until then, moot; when you do, copy `revoked_keys` across as part of revoking. |
 | ⚪ | A machine that enrolled but never once connected is invisible to the proxy — enrolment writes nothing there. | The installer reports success on the target instead. |

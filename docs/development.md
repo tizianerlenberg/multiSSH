@@ -48,8 +48,9 @@ container, or says plainly that it skipped them.
 
 Deployment lives in `deploy/`: `push.sh` (build and ship to the proxy host),
 `install-proxy.sh` (run there, idempotent), `update-agents.sh` (roll a build
-out to targets one at a time), and `authorize.sh` (push a curated login-key set
-to targets, each change confirmed).
+out to targets one at a time), `release.sh` (build, sign and publish an agent
+release from the workstation), and `authorize.sh` (push a curated login-key
+set to targets, each change confirmed).
 
 CI runs `gofmt`, `go vet`, `go test -race`, a cross-compile of all five
 platforms, `sh -n` and `shellcheck` over the installer, and a PowerShell parse

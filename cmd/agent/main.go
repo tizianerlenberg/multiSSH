@@ -24,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"multissh/internal/release"
 	"multissh/internal/sshx"
 )
 
@@ -60,6 +61,10 @@ type ptyProcess interface {
 	Terminate()
 }
 
+// Set by the workstation release build. Development and bootstrap builds
+// start at zero and retain any committed or attempted version on disk.
+var releaseVersion = "0"
+
 func main() {
 	var (
 		proxyAddr          = flag.String("proxy", "", "proxy websocket URL, e.g. wss://multissh.example.com/agent")
@@ -73,6 +78,8 @@ func main() {
 		logFile            = flag.String("log", "", "append logs to this file instead of stderr")
 		hsTimeout          = flag.Duration("handshake-timeout", embeddedHandshakeTimeout, "how long a tunnel may stay silent before the embedded server closes it")
 		allowTCPForwarding = flag.Bool("allow-tcp-forwarding", true, "allow authenticated users to forward TCP connections from this agent")
+		selfUpdate         = flag.Bool("self-update", true, "check for signed updates on Linux and macOS")
+		updateChannel      = flag.String("update-channel", "stable", "signed update channel: stable or beta")
 	)
 	flag.Parse()
 	embeddedHandshakeTimeout = *hsTimeout
@@ -90,6 +97,14 @@ func main() {
 		defer f.Close()
 		log.SetOutput(f)
 		log.SetFlags(log.Ldate | log.Ltime)
+	}
+
+	if !release.IsChannel(*updateChannel) {
+		log.Fatal("-update-channel must be stable or beta")
+	}
+	registered, err := runUpdateSupervisor(*selfUpdate, *showKeys, *updateChannel, *authKeys, *proxyHost)
+	if err != nil {
+		log.Fatalf("agent supervisor: %v", err)
 	}
 
 	idSigner, err := sshx.LoadOrCreateHostKey(*identity)
@@ -184,7 +199,7 @@ func main() {
 			wg.Add(1)
 			go func(target string) {
 				defer wg.Done()
-				maintain(target, *proxyHost, clientCfg, hostSigner, *authKeys, *allowTCPForwarding)
+				maintain(target, *proxyHost, clientCfg, hostSigner, *authKeys, *allowTCPForwarding, registered)
 			}(p)
 		}
 		wg.Wait()
@@ -221,11 +236,11 @@ var ownBuildID = sync.OnceValue(func() string {
 // maintain keeps one proxy registration alive forever. The agent is the side
 // that must survive NAT timeouts, laptop sleep and the proxy restarting, so
 // this never gives up.
-func maintain(target, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string, allowTCPForwarding bool) {
+func maintain(target, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string, allowTCPForwarding bool, registered func(string)) {
 	backoff := minBackoff
 	for {
 		started := time.Now()
-		err := session(target, wsHost, cfg, hostSigner, authKeys, allowTCPForwarding)
+		err := session(target, wsHost, cfg, hostSigner, authKeys, allowTCPForwarding, registered)
 		log.Printf("[%s] disconnected: %v", target, err)
 
 		// A session that stayed up proves this proxy is reachable, so start
@@ -307,7 +322,7 @@ func canonicalAddr(target string) string {
 }
 
 // session holds one registration open until the connection dies.
-func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string, allowTCPForwarding bool) error {
+func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string, allowTCPForwarding bool, registered func(string)) error {
 	raw, err := dialProxy(addr, wsHost, cfg.Timeout)
 	if err != nil {
 		return err
@@ -369,6 +384,17 @@ func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, 
 			go serveEmbedded(ch, hostSigner, authKeys, int(req.Version), allowTCPForwarding)
 		}
 	}()
+
+	if registered != nil {
+		// The proxy answers this existing keepalive after adding the agent
+		// to its registry. SSH authentication alone can precede rejection.
+		go func() {
+			ok, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			if err == nil && ok {
+				registered(addr)
+			}
+		}()
+	}
 
 	return client.Wait()
 }

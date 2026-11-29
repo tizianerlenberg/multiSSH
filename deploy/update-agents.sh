@@ -209,7 +209,7 @@ for d in '"$POSIX_DIRS"'; do
         . "$d/manifest"
         [ -n "$M_STATE" ] || M_STATE=$d
         [ -n "$M_BIN" ] || M_BIN=$d/multissh-agent
-        MULTISSH_UPDATE_FROM="'"$1"'" MULTISSH_NO_REFETCH=1 \
+        MULTISSH_UPDATE_FROM="'"$1"'" \
         MULTISSH_STATE_DIR="$M_STATE" MULTISSH_PREFIX="$(dirname "$M_BIN")" \
             sh "'"$2"'" --update -y
         rc=$?

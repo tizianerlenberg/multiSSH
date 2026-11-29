@@ -16,7 +16,13 @@ cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 
 mkdir -p "$OUT"
 
-for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do
+TARGETS="linux-amd64 linux-arm64 darwin-amd64 darwin-arm64"
+RELEASE_VERSION=${2:-}
+if [ -z "$RELEASE_VERSION" ]; then
+    TARGETS="$TARGETS windows-amd64"
+fi
+
+for target in $TARGETS; do
     os=${target%-*}
     arch=${target#*-}
     name=$target
@@ -28,12 +34,19 @@ for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; d
     # no console is allocated at all, and the agent logs to the file the
     # installer points -log at instead.
     ldflags="-s -w"
+    if [ -n "$RELEASE_VERSION" ]; then
+        ldflags="$ldflags -X main.releaseVersion=$RELEASE_VERSION"
+    fi
     if [ "$os" = windows ]; then
         ldflags="$ldflags -H windowsgui"
     fi
 
     GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" -o "$OUT/$name" ./cmd/agent
 done
+
+if [ -n "$RELEASE_VERSION" ]; then
+    exit 0
+fi
 
 echo "  multissh-proxy"
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o multissh-proxy ./cmd/proxy
