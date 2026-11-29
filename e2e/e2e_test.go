@@ -182,21 +182,15 @@ func setup(t *testing.T) *fixture {
 	f.userKey = userKey
 	writePub(t, p("users_authorized_keys"), userKey.PublicKey())
 
-	identity, err := sshx.LoadOrCreateHostKey(p("agent_identity"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	hostKey, err := sshx.LoadOrCreateHostKey(p("agent_host_key"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.agentFP = ssh.FingerprintSHA256(identity.PublicKey())
-	writePub(t, p("agent_identity.pub"), identity.PublicKey())
+	f.agentFP = ssh.FingerprintSHA256(hostKey.PublicKey())
 	writePub(t, p("agent_host_key.pub"), hostKey.PublicKey())
 
-	// The proxy signs the identity and derives the name from the host key.
-	out := f.run("-sign", "agent_identity.pub", "-sign-host-key", "agent_host_key.pub",
-		"-sign-label", f.friendly)
+	// The proxy certifies the host key and derives the name from it.
+	out := f.run("-sign", "agent_host_key.pub", "-sign-label", f.friendly)
 	for _, line := range strings.Split(out, "\n") {
 		if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "canonical" {
 			f.canonical = fields[1]
@@ -244,9 +238,8 @@ func (f *fixture) startAgent(extra ...string) {
 	f.t.Helper()
 	args := append([]string{
 		"-proxy", "ws://" + f.wsAddr + "/agent",
-		"-identity", "agent_identity",
 		"-host-key", "agent_host_key",
-		"-identity-cert", "agent_identity-cert.pub",
+		"-cert", "agent_host_key-cert.pub",
 		"-ca", "proxy_ca.pub",
 		"-authorized-keys", "agent_authorized_keys",
 	}, extra...)
@@ -394,13 +387,13 @@ func TestTargetIsReachableUnderBothNames(t *testing.T) {
 	if !strings.Contains(listing, f.friendly) {
 		t.Errorf("the friendly name is missing from the listing:\n%s", listing)
 	}
-	// The protocol version and the identity fingerprint are what an upgrade
+	// The protocol version and the host key fingerprint are what an upgrade
 	// sweep and a revocation are planned from, so they have to be visible.
 	if !strings.Contains(listing, sshx.DescribeProtocol(sshx.ProtocolVersion)) {
 		t.Errorf("the listing does not show the agent's protocol version:\n%s", listing)
 	}
 	if !strings.Contains(listing, f.agentFP) {
-		t.Errorf("the listing does not show the identity fingerprint:\n%s", listing)
+		t.Errorf("the listing does not show the host key fingerprint:\n%s", listing)
 	}
 
 	for _, name := range []string{f.canonical, f.friendly} {
@@ -770,13 +763,14 @@ func TestListingShowsTheHostKeyFingerprintSshWillPrint(t *testing.T) {
 	if !strings.Contains(listing, "host key  "+want) {
 		t.Errorf("the listing does not show the host key fingerprint %s:\n%s", want, listing)
 	}
-	// And it must be distinguishable from the identity fingerprint, which is a
-	// different key entirely and is only the handle for -revoke.
-	if !strings.Contains(listing, "identity  "+f.agentFP) {
-		t.Errorf("the listing does not label the identity fingerprint:\n%s", listing)
+	// It is also the key the agent signed in with, and so the handle for
+	// -revoke: one key, one fingerprint, read from the authentication rather
+	// than reported on the side.
+	if !strings.Contains(f.proxyLog.String(), "host key "+want) {
+		t.Errorf("the proxy did not register the agent by its host key %s:\n%s", want, f.proxyLog.String())
 	}
-	if want == f.agentFP {
-		t.Fatal("host key and identity key are the same key; the whole distinction is gone")
+	if strings.Contains(listing, "identity") {
+		t.Errorf("the listing still names a separate identity key:\n%s", listing)
 	}
 
 	// What ssh is offered on the wire must be that same key.

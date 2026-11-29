@@ -410,10 +410,14 @@ func TestPowerShellWritesKeyFilesAsAscii(t *testing.T) {
 	if !strings.Contains(script, "-Encoding ascii") {
 		t.Error("key files are written without an explicit encoding")
 	}
-	for _, f := range []string{"agent_identity-cert.pub", "proxy_ca.pub", "agent_authorized_keys"} {
+	for _, f := range []string{"proxy_ca.pub", "agent_authorized_keys"} {
 		if !strings.Contains(script, "Write-KeyFile (Join-Path $StateDir '"+f+"')") {
 			t.Errorf("%s is not written through Write-KeyFile", f)
 		}
+	}
+	if !strings.Contains(script, "$certPath = Join-Path $StateDir 'agent_host_key-cert.pub'") ||
+		!strings.Contains(script, "Write-KeyFile $certPath ") {
+		t.Error("the certificate is not written through Write-KeyFile")
 	}
 }
 
@@ -540,11 +544,10 @@ func TestUpdateScriptParsesOnlyTheOnlineSection(t *testing.T) {
 
  ONLINE (2)
 
-   workstation      workstation.nth7qgghi7j7      linux    v1 OUTDATED
+   workstation      workstation.nth7qgghi7j7      linux    v2 OUTDATED
        host key  SHA256:/XmRlLQzuatMnjzd87t4qacwiU+MNBNBwdkce60vTz4
-       identity  SHA256:hGFnasqDqhL/6mTmiGX/7ogUM6Y0XgDPMPc49Waqou0
-   laptop           laptop.eceqxx2be7uw           windows  v1 current
-       identity  SHA256:5UuBiRDBot0w6K7hUdVKe+zL/OZXtJsuJFuXGvtpxLE
+   laptop           laptop.eceqxx2be7uw           windows  v2 current
+       host key  SHA256:5UuBiRDBot0w6K7hUdVKe+zL/OZXtJsuJFuXGvtpxLE
 
  NOT CONNECTED (1)
 
@@ -555,7 +558,7 @@ func TestUpdateScriptParsesOnlyTheOnlineSection(t *testing.T) {
    ssh -J <thisproxy> user@workstation
 
    paste the host key above into it and ssh checks it for you.
-   'identity' is a different key: the handle for -revoke.
+   The same fingerprint is the handle for -revoke.
 `
 	cmd := exec.Command("awk", prog)
 	cmd.Stdin = strings.NewReader(listing)
@@ -736,7 +739,7 @@ func TestPowerShellRunsTheAgentThroughStartProcess(t *testing.T) {
 	// Windows PowerShell does not quote array elements, and these paths live
 	// under a user profile -- "C:\Users\Firstname Lastname\..." would arrive
 	// as two arguments.
-	if !strings.Contains(script, `'-show-keys -identity "{0}" -host-key "{1}"' -f $idPath, $hostPath`) {
+	if !strings.Contains(script, `'-show-keys -host-key "{0}"' -f $hostPath`) {
 		t.Error("the agent's arguments are not explicitly quoted; a user profile path containing a space would be split")
 	}
 }

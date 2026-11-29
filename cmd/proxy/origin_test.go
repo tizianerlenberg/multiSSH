@@ -55,7 +55,6 @@ func TestEnrolledCertificateNamesItsPassword(t *testing.T) {
 	body, _ := json.Marshal(enrolRequest{
 		Password: "correct horse battery",
 		Name:     "laptop",
-		IdentKey: string(ssh.MarshalAuthorizedKey(newTestKey(t).PublicKey())),
 		HostKey:  string(ssh.MarshalAuthorizedKey(newTestKey(t).PublicKey())),
 	})
 	rec := httptest.NewRecorder()
@@ -88,18 +87,14 @@ func TestEnrolledCertificateNamesItsPassword(t *testing.T) {
 // certificate would look exactly like one enrolled before marking existed.
 func TestSignedCertificateIsMarkedOffline(t *testing.T) {
 	dir := t.TempDir()
-	id, host := filepath.Join(dir, "id.pub"), filepath.Join(dir, "host.pub")
-	writeKey := func(path string) {
-		if err := os.WriteFile(path, ssh.MarshalAuthorizedKey(newTestKey(t).PublicKey()), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeKey(id)
-	writeKey(host)
-	if err := issueCert(newTestKey(t), id, host, "laptop", filepath.Join(dir, "labels"), 0); err != nil {
+	host := filepath.Join(dir, "host.pub")
+	if err := os.WriteFile(host, ssh.MarshalAuthorizedKey(newTestKey(t).PublicKey()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cert, err := sshx.LoadCert(filepath.Join(dir, "id-cert.pub"))
+	if err := issueCert(newTestKey(t), host, "laptop", 0); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := sshx.LoadCert(filepath.Join(dir, "host-cert.pub"))
 	if err != nil {
 		t.Fatal(err)
 	}

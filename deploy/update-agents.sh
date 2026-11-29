@@ -127,7 +127,7 @@ targets() {
         /^ ONLINE \(/      { inside = 1; next }
         /^ [A-Z]+/         { inside = 0 }
         !inside            { next }
-        # "<friendly> <canonical> <platform> v1 <state>", friendly possibly
+        # "<friendly> <canonical> <platform> v2 <state>", friendly possibly
         # blank. The canonical name is the field carrying a dot.
         {
             name = ""; state = ""; platform = ""

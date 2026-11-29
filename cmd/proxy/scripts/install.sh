@@ -301,7 +301,7 @@ if [ "$MODE" = uninstall ]; then
     [ -f "$MANIFEST" ] || die "nothing installed here (no $MANIFEST)"
     echo "will remove:"
     echo "  $BIN"
-    echo "  $STATE  (identity key, host key, certificate)"
+    echo "  $STATE  (host key, certificate)"
     echo "  the service unit"
     if [ -n "$INTERACTIVE" ]; then
         printf 'remove, including the keys? [y/N]: ' > /dev/tty
@@ -337,7 +337,7 @@ if [ "$MODE" = install ] && [ -f "$MANIFEST" ] && [ -z "$REENROLL" ]; then
     [ -z "$NO_TCP_FORWARDING" ] || die "set -allow-tcp-forwarding=false in the existing service arguments"
     [ -z "$NO_SELF_UPDATE$UPDATE_CHANNEL" ] || die "set -self-update or -update-channel in the existing service arguments"
     echo "already installed here (${M_CANONICAL:-unknown}); updating instead."
-    echo "pass --reenroll to discard that identity and enrol afresh."
+    echo "pass --reenroll to enrol afresh; the host key, and so the name, is kept."
     MODE=update
 fi
 
@@ -448,6 +448,15 @@ fi
 if [ "$MODE" = update ]; then
     [ -f "$MANIFEST" ] || die "nothing installed here (no $MANIFEST)"
 
+    # Agents before protocol v2 signed in with a separate identity key. The
+    # binary from here on has no such key and no flag for it, and no proxy
+    # from here on accepts one, so swapping the binary under the old service
+    # arguments would leave a machine that never connects again. Refuse, and
+    # name the way through: a fresh enrolment, which keeps agent_host_key.
+    if [ -f "$STATE/agent_identity-cert.pub" ] && [ ! -f "$STATE/agent_host_key-cert.pub" ]; then
+        die "this machine was enrolled before agents signed in with their host key; an update cannot carry it over. Re-run the installer with --reenroll: it keeps agent_host_key, so the name and users' known_hosts entries stay valid."
+    fi
+
     if [ -n "${MULTISSH_UPDATE_FROM:-}" ]; then
         # Explicit workstation push over an authenticated tunnel, also used
         # to migrate existing installs and their saved management scripts.
@@ -511,16 +520,20 @@ mkdir -p "$STATE"
 chmod 0700 "$STATE"
 download_binary
 
-# Private keys are generated here and never leave the machine; only the public
-# halves are sent for signing.
+# The private key is generated here and never leaves the machine; only the
+# public half is sent for signing. One key: the embedded server presents it to
+# users, and it signs the agent in to the proxy with the certificate issued on
+# it. An existing one is kept, which is what lets a re-enrolment keep the
+# machine's canonical name and every known_hosts entry for it.
 have ssh-keygen || die "need ssh-keygen"
-[ -f "$STATE/agent_identity" ]  || ssh-keygen -t ed25519 -N '' -q -C "multissh-identity" -f "$STATE/agent_identity"
 [ -f "$STATE/agent_host_key" ]  || ssh-keygen -t ed25519 -N '' -q -C "multissh-host"     -f "$STATE/agent_host_key"
+# The separate identity key of agents before protocol v2 is no longer used by
+# anything. A private key nobody needs is only a liability, so it goes.
+rm -f "$STATE/agent_identity" "$STATE/agent_identity.pub" "$STATE/agent_identity-cert.pub"
 
 json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'; }
-REQ=$(printf '{"password":"%s","name":"%s","identity_key":"%s","host_key":"%s","version":"%s","platform":"%s"}' \
+REQ=$(printf '{"password":"%s","name":"%s","host_key":"%s","version":"%s","platform":"%s"}' \
     "$(json_escape "$PASSWORD")" "$(json_escape "$NAME")" \
-    "$(json_escape "$(cat "$STATE/agent_identity.pub")")" \
     "$(json_escape "$(cat "$STATE/agent_host_key.pub")")" \
     "$VERSION" "$PLATFORM")
 
@@ -533,17 +546,17 @@ RESP=$(printf '%s' "$REQ" | curl -fsSL --retry 4 --retry-delay 5 -X POST -H 'Con
 field() { printf '%s' "$RESP" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p" | head -1; }
 unescape() { printf '%b' "$1"; }
 
-unescape "$(field certificate)"      > "$STATE/agent_identity-cert.pub"
+unescape "$(field certificate)"      > "$STATE/agent_host_key-cert.pub"
 unescape "$(field ca)"               > "$STATE/proxy_ca.pub"
 if [ ! -f "$STATE/agent_authorized_keys" ]; then
     unescape "$(field authorized_keys)" > "$STATE/agent_authorized_keys"
 fi
 CANONICAL=$(field canonical)
 FRIENDLY=$(field friendly)
-[ -s "$STATE/agent_identity-cert.pub" ] || die "the proxy returned no certificate"
+[ -s "$STATE/agent_host_key-cert.pub" ] || die "the proxy returned no certificate"
 
 printf 'PROXY=%s\n' "$PROXY_LIST" > "$STATE/config"
-chmod 0600 "$STATE"/agent_identity "$STATE"/agent_host_key "$STATE/config"
+chmod 0600 "$STATE"/agent_host_key "$STATE/config"
 
 # ---------------------------------------------------------------- service
 
@@ -556,9 +569,8 @@ chmod 0600 "$STATE"/agent_identity "$STATE"/agent_host_key "$STATE/config"
 agent_args() {
     printf '%s\n' \
         -proxy "$PROXY_LIST" \
-        -identity "$STATE/agent_identity" \
         -host-key "$STATE/agent_host_key" \
-        -identity-cert "$STATE/agent_identity-cert.pub" \
+        -cert "$STATE/agent_host_key-cert.pub" \
         -ca "$STATE/proxy_ca.pub" \
         -authorized-keys "$STATE/agent_authorized_keys"
     if [ -n "$NO_TCP_FORWARDING" ]; then

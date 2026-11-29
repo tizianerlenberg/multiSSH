@@ -21,8 +21,9 @@ import (
 	"multissh/internal/sshx"
 )
 
-// Enrolment hands a machine its identity: the proxy signs the identity key it
-// generated locally and derives its canonical name from its host key. Nothing
+// Enrolment hands a machine its identity: the proxy signs the host key it
+// generated locally, as a user certificate, and derives its canonical name
+// from that same key. Nothing
 // is stored here, so this endpoint adds no state to back up.
 //
 // A password rather than a one-time token, with a lifetime chosen when it is
@@ -230,8 +231,12 @@ func (l *limiter) allow(key string) bool {
 type enrolRequest struct {
 	Password string `json:"password"`
 	Name     string `json:"name"`
-	IdentKey string `json:"identity_key"` // authorized_keys form
-	HostKey  string `json:"host_key"`
+	HostKey  string `json:"host_key"` // authorized_keys form
+	// IdentKey is what installers before protocol v2 sent beside the host
+	// key. Read only to refuse such a request by name: signing its host key
+	// would hand back a certificate the old agent cannot use, and the
+	// installer would report success for a machine that never connects.
+	IdentKey string `json:"identity_key"`
 	Version  string `json:"version"`
 	Platform string `json:"platform"`
 }
@@ -307,13 +312,13 @@ func (e *enroller) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	identPub, err := parseAuthorizedKey(req.IdentKey)
-	if err != nil {
-		http.Error(w, "bad identity key", http.StatusBadRequest)
+	if req.IdentKey != "" {
+		logf("enrol refused from %s: an installer from before host key authentication", who)
+		http.Error(w, "this installer predates host key authentication; fetch install.sh or install.ps1 from this proxy again", http.StatusBadRequest)
 		return
 	}
 	hostPub, err := parseAuthorizedKey(req.HostKey)
-	if err != nil {
+	if _, isCert := hostPub.(*ssh.Certificate); err != nil || isCert {
 		http.Error(w, "bad host key", http.StatusBadRequest)
 		return
 	}
@@ -324,11 +329,11 @@ func (e *enroller) handle(w http.ResponseWriter, r *http.Request) {
 	// there is somewhere to put the reason.
 	//
 	// This does not stop a machine still in someone else's hands from enrolling
-	// under a *new* identity key, which no key-based revocation can. Removing
+	// under a *new* host key, which no key-based revocation can. Removing
 	// the enrolment password is the lever for that, and -revoke says so.
-	if note, yes := e.revoked.revoked(ssh.FingerprintSHA256(identPub)); yes {
-		logf("enrol refused from %s: identity key is revoked (%s)", who, note)
-		http.Error(w, "this identity key is revoked", http.StatusForbidden)
+	if note, yes := e.revoked.revoked(ssh.FingerprintSHA256(hostPub)); yes {
+		logf("enrol refused from %s: host key is revoked (%s)", who, note)
+		http.Error(w, "this host key is revoked", http.StatusForbidden)
 		return
 	}
 
@@ -344,7 +349,7 @@ func (e *enroller) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cert, err := sshx.SignCert(e.ca, identPub, ssh.UserCert, canonical,
+	cert, err := sshx.SignCert(e.ca, hostPub, ssh.UserCert, canonical,
 		[]string{canonical, name}, e.validity,
 		map[string]string{sshx.ExtEnrolledBy: passwordOrigin(used)})
 	if err != nil {
