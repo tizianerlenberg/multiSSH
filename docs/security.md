@@ -384,6 +384,9 @@ The operational properties:
   password file leaves the previous set in force rather than disabling enrolment
 - publishing a new agent build and reloading with `SIGHUP` disconnects no agent,
   and the listing flips to `OUTDATED`
+- the agent gives the WebSocket upgrade and the outer SSH handshake separate
+  10-second deadlines. A failed handshake returns to the reconnect loop, and
+  a successful one clears the deadline before registration
 - the agent's inner handshake is bounded, so a tunnel opened and left silent is
   closed rather than held
 - `authorize.sh` adds and removes login keys, keeps a key whose removal was
