@@ -18,6 +18,7 @@ HASHES='__HASHES__'
 
 MODE=install
 REENROLL=
+NO_TCP_FORWARDING=
 ASSUME_YES=${MULTISSH_YES:-}
 
 for arg in "$@"; do
@@ -27,6 +28,7 @@ for arg in "$@"; do
         --rollback)  MODE=rollback ;;
         -y|--yes)    ASSUME_YES=1 ;;
         --reenroll)  REENROLL=1 ;;
+        --no-tcp-forwarding) NO_TCP_FORWARDING=1 ;;
         -h|--help)
             cat <<EOF
 multiSSH agent installer
@@ -38,6 +40,7 @@ multiSSH agent installer
 
   -y, --yes                  accept defaults, do not prompt
       --reenroll             force a fresh enrolment over an existing install
+      --no-tcp-forwarding    disable TCP forwarding when enrolling an agent
 
 Piped from curl, pass options after '--':
   curl -fsSL $BASE_URL/install.sh | sudo sh -s -- --uninstall
@@ -49,6 +52,11 @@ EOF
         *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
     esac
 done
+
+if [ -n "$NO_TCP_FORWARDING" ] && [ "$MODE" != install ]; then
+    echo "--no-tcp-forwarding is only available when enrolling an agent" >&2
+    exit 2
+fi
 
 # Where this copy of the script is. The copy saved beside the agent lives in
 # the state directory, so it can find its own manifest even when the install
@@ -341,6 +349,7 @@ fi
 # not enrol it a second time under a new identity. Enrolling again would leave
 # the old certificate valid and the old name occupied.
 if [ "$MODE" = install ] && [ -f "$MANIFEST" ] && [ -z "$REENROLL" ]; then
+    [ -z "$NO_TCP_FORWARDING" ] || die "set -allow-tcp-forwarding=false in the existing service arguments"
     echo "already installed here (${M_CANONICAL:-unknown}); updating instead."
     echo "pass --reenroll to discard that identity and enrol afresh."
     MODE=update
@@ -604,6 +613,9 @@ agent_args() {
         -identity-cert "$STATE/agent_identity-cert.pub" \
         -ca "$STATE/proxy_ca.pub" \
         -authorized-keys "$STATE/agent_authorized_keys"
+    if [ -n "$NO_TCP_FORWARDING" ]; then
+        printf '%s\n' -allow-tcp-forwarding=false
+    fi
 }
 
 # systemd accepts quoted arguments, so quote every one rather than hoping none

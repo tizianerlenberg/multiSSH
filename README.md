@@ -297,6 +297,28 @@ with. An ssh client never tells the server which name it dialled, so without
 `-ssh-host` the proxy says the address is unknown instead of guessing one.
 Anything else prints a short usage and exits 2. These commands only format
 the listing; they open nothing and run nothing on the proxy.
+
+### Forwarding through a target
+
+After authenticating to the target with a key in its `agent_authorized_keys`,
+you can use that agent as another jump host or open local and dynamic TCP
+forwards. The target resolves the destination and connects from its own network,
+including to services bound to its loopback interface.
+
+```bash
+ssh -J proxy,relay user@host.example
+ssh -N -J proxy -L 8080:service.example:80 relay
+ssh -N -J proxy -D 1080 relay
+```
+
+Forwarding defaults to on. To disable it per agent, start the agent with
+`-allow-tcp-forwarding=false`. When enrolling, pass `--no-tcp-forwarding`
+to the Linux/macOS installer or `-NoTcpForwarding` to the Windows installer
+(run the saved script with that argument). The agent logs each forwarding
+outcome with the authenticated key fingerprint and any decoded destination.
+Remote forwarding (`ssh -R`) is unsupported. See
+[TCP forwarding](docs/security.md#tcp-forwarding) for the access this grants.
+
 ---
 
 ## Documentation

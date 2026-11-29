@@ -30,6 +30,7 @@ param(
     [switch]$Rollback,
     [switch]$StartOnly,
     [switch]$Reenroll,
+    [switch]$NoTcpForwarding,
     [switch]$Yes,
     [string]$Name,
     [string]$Password,
@@ -436,6 +437,10 @@ if ($Scope -eq 'system') {
 $Binary   = Join-Path $InstallDir 'multissh-agent.exe'
 $Manifest = Join-Path $StateDir 'manifest.json'
 
+if ($NoTcpForwarding -and ($Update -or $Rollback -or $Uninstall -or $StartOnly)) {
+    Die '-NoTcpForwarding is only available when enrolling an agent'
+}
+
 # ------------------------------------------------------------- start only
 
 # Invoked by the one-shot task above, and by nothing else. Does the stop and
@@ -545,6 +550,7 @@ if ($Update -and -not $env:MULTISSH_NO_REFETCH -and (Test-Path $Manifest)) {
 
 $existing = Get-Manifest
 if ($existing -and -not $Reenroll) {
+    if ($NoTcpForwarding) { Die 'set -allow-tcp-forwarding=false in the existing agent startup arguments' }
     if (-not $Update) {
         Write-Host "already installed here ($($existing.canonical)); updating instead."
         Write-Host "pass -Reenroll to discard that identity and enrol afresh."
@@ -711,6 +717,9 @@ $argline = "-proxy $Proxies -log `"$logPath`" -identity `"$idPath`" -host-key `"
            "-identity-cert `"$(Join-Path $StateDir 'agent_identity-cert.pub')`" " +
            "-ca `"$(Join-Path $StateDir 'proxy_ca.pub')`" " +
            "-authorized-keys `"$(Join-Path $StateDir 'agent_authorized_keys')`""
+if ($NoTcpForwarding) {
+    $argline += ' -allow-tcp-forwarding=false'
+}
 
 @{
     version   = $Version

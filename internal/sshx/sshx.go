@@ -23,8 +23,7 @@ import (
 // TunnelChannelType is the channel the proxy opens toward a registered agent.
 const TunnelChannelType = "tunnel@multissh"
 
-// DirectTCPIP is the RFC 4254 section 7.2 direct-tcpip payload. DestPort is
-// fully client-controlled, so never act on it.
+// DirectTCPIP is the client-supplied RFC 4254 section 7.2 direct-tcpip payload.
 type DirectTCPIP struct {
 	DestHost string
 	DestPort uint32
