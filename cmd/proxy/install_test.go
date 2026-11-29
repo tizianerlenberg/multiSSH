@@ -280,3 +280,39 @@ func TestPushedUpdateInstallsWithoutTheProxy(t *testing.T) {
 		t.Errorf("did not report a pushed update:\n%s", out)
 	}
 }
+
+func TestSystemInstallerRefusesStateWithoutManifest(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	binDir := filepath.Join(dir, "bin")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(state, "agent_host_key")
+	const key = "pre-existing file"
+	if err := os.WriteFile(keyPath, []byte(key), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate scope selection without root. Any attempt to download fails
+	// locally, so a regression cannot reach enrolment or service registration.
+	script := `id() { echo 0; }
+curl() { echo "unexpected download" >&2; exit 99; }
+` + renderedInstaller(t, map[string]string{"linux-amd64": "unused"})
+	for _, args := range [][]string{{"-y"}, {"-y", "--reenroll"}} {
+		cmd := exec.Command("sh", append([]string{"-s", "--"}, args...)...)
+		cmd.Stdin = strings.NewReader(script)
+		cmd.Env = append(os.Environ(), "MULTISSH_SCOPE=system", "MULTISSH_STATE_DIR="+state,
+			"MULTISSH_PREFIX="+binDir, "MULTISSH_NAME=fixture", "MULTISSH_PASSWORD=fixture")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "refusing existing system state") || strings.Contains(string(out), "unexpected download") {
+			t.Fatalf("%v: wanted a state refusal before download, got %v\n%s", args, err, out)
+		}
+	}
+	got, err := os.ReadFile(keyPath)
+	if err != nil || string(got) != key {
+		t.Fatalf("pre-existing file changed: %q, %v", got, err)
+	}
+}

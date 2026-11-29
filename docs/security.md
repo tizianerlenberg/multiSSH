@@ -317,6 +317,9 @@ first of them:
 
 The operational properties:
 
+- fresh system installs refuse state left without an install manifest before
+  using its files. Windows also checks existing system state ownership and ACLs
+  before using its manifest
 - `/healthz` reports without naming a single target
 - a withdrawn enrolment password stops working on reload, and a corrupt
   password file leaves the previous set in force rather than disabling enrolment
