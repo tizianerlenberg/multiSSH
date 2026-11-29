@@ -270,6 +270,33 @@ because they are easy to confuse and only one of them is for verifying:
 machine runs a binary this proxy still serves — see
 [updating agents](docs/operations.md#updating-agents).
 
+### Commands
+
+`ssh proxy` takes a command, for scripts and for finding one machine among
+many. No terminal or console is involved; each is an ordinary `exec`.
+
+```bash
+$ ssh proxy find home
+homeserver.4kfq2wtnbxue  (homeserver)  linux
+  to connect:
+  ssh -J you@proxy.example.net:2022 homeserver
+
+$ ssh proxy config >> ~/.ssh/config
+$ ssh homeserver
+```
+
+`find` shows only the matches (friendly and canonical names, ignoring case),
+each with the command to reach it, and exits 1 when nothing matches. `config`
+prints Host blocks: one for the proxy, called `multissh`, and one per target
+jumping through it, under its friendly and canonical names. Machines that are
+remembered but not connected are included under their canonical name.
+
+The proxy's address in that output comes from `-ssh-host` (`host`,
+`host:port` or `host -p port`), and the user from the name you connected
+with. An ssh client never tells the server which name it dialled, so without
+`-ssh-host` the proxy says the address is unknown instead of guessing one.
+Anything else prints a short usage and exits 2. These commands only format
+the listing; they open nothing and run nothing on the proxy.
 ---
 
 ## Documentation

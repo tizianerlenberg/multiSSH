@@ -6,8 +6,10 @@
 //	-agent-addr  targets registering themselves, over a websocket
 //
 // The proxy implements exactly two things on the user side: a session that
-// prints the target list, and direct-tcpip to a registered label. Anything
-// else is refused, and no client-supplied string ever reaches a dial call.
+// prints the target list (or, as an exec request, a few read-only commands
+// that format it differently), and direct-tcpip to a registered label.
+// Anything else is refused, and no client-supplied string ever reaches a dial
+// call.
 package main
 
 import (
@@ -349,7 +351,7 @@ func main() {
 		distDir    = flag.String("dist", "dist", "directory of agent builds named <os>-<arch>")
 		publicURL  = flag.String("public-url", "", "how targets reach this proxy, e.g. https://multissh.example.com; enables the installer")
 		enrolValid = flag.Duration("enrol-validity", 0, "lifetime of issued certificates; 0 never expires")
-		sshHost    = flag.String("ssh-host", "", "how users reach the ssh listener, e.g. proxy.example.com -p 2022; shown on the landing page")
+		sshHost    = flag.String("ssh-host", "", "how users reach the ssh listener, e.g. proxy.example.com -p 2022; shown on the landing page and by `ssh proxy find|config`")
 		staleAfter = flag.Duration("stale-after", 30*24*time.Hour, "flag targets not seen for this long as stale")
 		// The default accepts everything, including agents installed before
 		// the version handshake existed. Refusing old agents strands machines
@@ -789,8 +791,15 @@ func main() {
 	go serveWebSocket(*wsAddr, *wsPath, "agent", agentCfg, agentHandler,
 		serveHealth(reg, seen, revoked, dist, *staleAfter), extra, agentSlots, trusted)
 
+	// Unparseable is treated as unknown: the commands then say they do not
+	// know the address instead of printing a wrong one.
+	userFacing, err := parseSSHHost(*sshHost)
+	if err != nil {
+		log.Printf("%v; find and config will say the address is unknown", err)
+	}
+
 	serve(*userAddr, "user", userCfg, func(c *ssh.ServerConn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request) {
-		handleUser(reg, seen, dist, *staleAfter, c, chans, reqs)
+		handleUser(reg, seen, dist, *staleAfter, userFacing, c, chans, reqs)
 	}, userSlots)
 }
 
@@ -1187,7 +1196,7 @@ func probeLiveness(conn ssh.Conn, label string, stop <-chan struct{}) {
 	}
 }
 
-func handleUser(reg *registry, seen *sightings, dist *distributor, staleAfter time.Duration, conn *ssh.ServerConn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request) {
+func handleUser(reg *registry, seen *sightings, dist *distributor, staleAfter time.Duration, addr proxyAddr, conn *ssh.ServerConn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request) {
 	log.Printf("user %q connected from %s", conn.User(), conn.RemoteAddr())
 
 	// Draining is mandatory or the connection deadlocks. Replying false is the
@@ -1206,7 +1215,7 @@ func handleUser(reg *registry, seen *sightings, dist *distributor, staleAfter ti
 	for nc := range chans {
 		switch nc.ChannelType() {
 		case "session":
-			go serveListing(reg, seen, dist, staleAfter, nc)
+			go serveListing(reg, seen, dist, staleAfter, addr, conn.User(), nc)
 		case "direct-tcpip":
 			go serveJump(reg, conn, nc)
 		default:
@@ -1216,8 +1225,9 @@ func handleUser(reg *registry, seen *sightings, dist *distributor, staleAfter ti
 	}
 }
 
-// serveListing answers a plain `ssh proxy` with the available targets.
-func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter time.Duration, nc ssh.NewChannel) {
+// serveListing answers a plain `ssh proxy` with the available targets, and
+// `ssh proxy <command>` with the output of runCommand.
+func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter time.Duration, addr proxyAddr, user string, nc ssh.NewChannel) {
 	ch, reqs, err := nc.Accept()
 	if err != nil {
 		return
@@ -1226,10 +1236,37 @@ func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter 
 	staleBefore := time.Now().Add(-staleAfter)
 	current := dist.builds()
 	knowBuilds := dist.serving()
+	pty := false
 
 	for req := range reqs {
 		switch req.Type {
+		case "exec":
+			var p struct{ Command string }
+			if err := ssh.Unmarshal(req.Payload, &p); err != nil {
+				if req.WantReply {
+					req.Reply(false, nil)
+				}
+				continue
+			}
+			if req.WantReply {
+				req.Reply(true, nil)
+			}
+			list := reg.listing()
+			res := runCommand(p.Command, user, addr, list, notConnected(list, seen))
+			// With a terminal the client is in raw mode, so a bare newline
+			// would staircase. Without one, the output may be redirected into
+			// a file and must stay plain.
+			out, errOut := res.stdout, res.stderr
+			if pty {
+				out = strings.ReplaceAll(out, "\n", "\r\n")
+				errOut = strings.ReplaceAll(errOut, "\n", "\r\n")
+			}
+			io.WriteString(ch, out)
+			io.WriteString(ch.Stderr(), errOut)
+			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{res.status}))
+			return
 		case "pty-req", "shell":
+			pty = true
 			if req.WantReply {
 				req.Reply(true, nil)
 			}
@@ -1237,16 +1274,7 @@ func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter 
 				continue
 			}
 			list := reg.listing()
-			online := map[string]bool{}
-			for _, t := range list {
-				online[t.Canonical] = true
-			}
-			var missing []sighting
-			for _, k := range seen.known() {
-				if !online[k.Name] {
-					missing = append(missing, k)
-				}
-			}
+			missing := notConnected(list, seen)
 
 			// Widths come from the data. Fixed ones truncated nothing but
 			// misaligned everything the moment a name outgrew them, which for
@@ -1312,12 +1340,27 @@ func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter 
 			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 			return
 		default:
-			// exec, subsystem, x11-req, auth-agent-req all land here.
+			// subsystem, x11-req, auth-agent-req, env all land here.
 			if req.WantReply {
 				req.Reply(false, nil)
 			}
 		}
 	}
+}
+
+// notConnected is every remembered target that is not in list.
+func notConnected(list []target, seen *sightings) []sighting {
+	online := map[string]bool{}
+	for _, t := range list {
+		online[t.Canonical] = true
+	}
+	var missing []sighting
+	for _, k := range seen.known() {
+		if !online[k.Name] {
+			missing = append(missing, k)
+		}
+	}
+	return missing
 }
 
 // ownBuildID hashes this executable, so `push.sh` can confirm from /healthz
