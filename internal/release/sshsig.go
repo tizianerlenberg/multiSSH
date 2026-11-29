@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math/big"
+	"strings"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -16,11 +17,14 @@ import (
 const (
 	namespace = "multissh-release"
 	magic     = "SSHSIG"
+
+	skUserPresence     = 0x01
+	skUserVerification = 0x04
 )
 
 // Verify implements OpenSSH PROTOCOL.sshsig version 1. The key in the envelope
 // is only an identifier. It must match an entry in the local authorized keys.
-func Verify(message, armored []byte, allowed map[string]bool) error {
+func Verify(message, armored []byte, allowed map[string][]string) error {
 	const (
 		begin = "-----BEGIN SSH SIGNATURE-----\n"
 		end   = "\n-----END SSH SIGNATURE-----"
@@ -57,7 +61,8 @@ func Verify(message, armored []byte, allowed map[string]bool) error {
 	if envelope.Version != 1 || envelope.Namespace != namespace {
 		return fmt.Errorf("unsupported SSHSIG version or namespace")
 	}
-	if !allowed[envelope.Key] {
+	options, ok := allowed[envelope.Key]
+	if !ok {
 		return fmt.Errorf("release signing key is absent from agent_authorized_keys")
 	}
 	key, err := ssh.ParsePublicKey([]byte(envelope.Key))
@@ -93,7 +98,7 @@ func Verify(message, armored []byte, allowed map[string]bool) error {
 	}
 	switch key.Type() {
 	case ssh.KeyAlgoSKED25519, ssh.KeyAlgoSKECDSA256:
-		return verifySK(key, signed, &sig)
+		return verifySK(key, signed, &sig, options)
 	case ssh.KeyAlgoRSA:
 		if sig.Format != ssh.KeyAlgoRSASHA256 && sig.Format != ssh.KeyAlgoRSASHA512 {
 			return fmt.Errorf("SSHSIG requires RSA SHA-2 signatures")
@@ -109,10 +114,10 @@ func Verify(message, armored []byte, allowed map[string]bool) error {
 	return key.Verify(signed, &sig)
 }
 
-// OpenSSH SSHSIG verifies SK flags and counter as part of the authenticator
-// data. Unlike SSH login, plain-key SSHSIG does not impose a presence bit or
-// track counters. x/crypto's SK Verify methods impose login presence policy.
-func verifySK(key ssh.PublicKey, signed []byte, sig *ssh.Signature) error {
+// The authenticator signs its flags and counter. Release verification requires
+// user presence by default and applies the local key's presence and verification
+// options. It does not track counters across releases.
+func verifySK(key ssh.PublicKey, signed []byte, sig *ssh.Signature, options []string) error {
 	if sig.Format != key.Type() {
 		return fmt.Errorf("SSHSIG key and security-key signature types differ")
 	}
@@ -122,6 +127,21 @@ func verifySK(key ssh.PublicKey, signed []byte, sig *ssh.Signature) error {
 	}
 	if err := ssh.Unmarshal(sig.Rest, &details); err != nil {
 		return err
+	}
+	required := byte(skUserPresence)
+	for _, option := range options {
+		switch strings.ToLower(option) {
+		case "no-touch-required":
+			required &^= skUserPresence
+		case "verify-required":
+			required |= skUserVerification
+		}
+	}
+	if required&skUserPresence != 0 && details.Flags&skUserPresence == 0 {
+		return fmt.Errorf("SSHSIG security-key signature requires user presence")
+	}
+	if required&skUserVerification != 0 && details.Flags&skUserVerification == 0 {
+		return fmt.Errorf("SSHSIG security-key signature requires user verification")
 	}
 	var application string
 	switch key.Type() {

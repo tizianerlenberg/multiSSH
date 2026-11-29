@@ -104,7 +104,7 @@ func (s releaseSource) candidate(ctx context.Context, channel, platform, keys, e
 	if err != nil {
 		return m, "", err
 	}
-	allowed, err := sshx.LoadAuthorizedKeys(keys)
+	allowed, err := sshx.LoadAuthorizedKeyOptions(keys)
 	if err != nil {
 		return m, "", err
 	}

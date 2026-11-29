@@ -171,6 +171,13 @@ Run the release command on the workstation with a key present in the target's
 local `agent_authorized_keys`. Pass a private key path or the public key path
 of a key available through `ssh-agent`.
 
+For a security key (`sk-*`), the agent requires the signature to attest user
+presence, typically a touch. Add `no-touch-required` to the key's line in
+`agent_authorized_keys` to allow a signature without user presence. Add
+`verify-required` to require user verification, such as a PIN, even if
+`no-touch-required` is also set. If the same key appears on multiple lines,
+the agent uses the first matching line's options for release verification.
+
 ```bash
 sh deploy/release.sh beta 101 ~/.ssh/release-key proxy-admin
 sh deploy/release.sh stable 101 ~/.ssh/release-key proxy-admin --promote

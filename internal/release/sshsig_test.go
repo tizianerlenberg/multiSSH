@@ -12,9 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
+	"multissh/internal/sshx"
 )
 
 func TestOpenSSHSignatures(t *testing.T) {
@@ -45,11 +47,11 @@ func TestOpenSSHSignatures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pub, _, _, _, err := ssh.ParseAuthorizedKey(raw)
+			pub, _, options, _, err := ssh.ParseAuthorizedKey(raw)
 			if err != nil {
 				t.Fatal(err)
 			}
-			allowed := map[string]bool{string(pub.Marshal()): true}
+			allowed := map[string][]string{string(pub.Marshal()): options}
 			err = Verify(message, armor, allowed)
 			if tc.ns != namespace {
 				if err == nil {
@@ -98,13 +100,8 @@ func TestSecurityKeySignatures(t *testing.T) {
 				Namespace, Reserved, Hash string
 				Digest                    []byte
 			}{namespace, "", "sha512", sum[:]})...)
-			// The counter is big-endian. Plain-key SSHSIG accepts a valid
-			// signature without presence, just as ssh-keygen does.
-			details := []byte{0x04, 0, 0, 0x12, 0x34}
-			payload := append(sha256Bytes([]byte(application)), details...)
-			payload = append(payload, sha256Bytes(signed)...)
-
-			var public, signature []byte
+			var public []byte
+			var sign func([]byte) []byte
 			switch algo {
 			case ssh.KeyAlgoSKED25519:
 				pub, private, err := ed25519.GenerateKey(rand.Reader)
@@ -112,7 +109,7 @@ func TestSecurityKeySignatures(t *testing.T) {
 					t.Fatal(err)
 				}
 				public = ssh.Marshal(struct{ Type, Key, Application string }{algo, string(pub), application})
-				signature = ed25519.Sign(private, payload)
+				sign = func(payload []byte) []byte { return ed25519.Sign(private, payload) }
 			case ssh.KeyAlgoSKECDSA256:
 				private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 				if err != nil {
@@ -123,18 +120,61 @@ func TestSecurityKeySignatures(t *testing.T) {
 					t.Fatal(err)
 				}
 				public = ssh.Marshal(struct{ Type, Curve, Point, Application string }{algo, "nistp256", string(point), application})
-				r, s, err := ecdsa.Sign(rand.Reader, private, sha256Bytes(payload))
-				if err != nil {
-					t.Fatal(err)
+				sign = func(payload []byte) []byte {
+					r, s, err := ecdsa.Sign(rand.Reader, private, sha256Bytes(payload))
+					if err != nil {
+						t.Fatal(err)
+					}
+					return ssh.Marshal(struct{ R, S *big.Int }{r, s})
 				}
-				signature = ssh.Marshal(struct{ R, S *big.Int }{r, s})
 			}
-			sig := ssh.Signature{Format: algo, Blob: signature, Rest: details}
-			envelope := signatureEnvelope{1, string(public), namespace, reserved, "sha512", ssh.Marshal(sig)}
-			allowed := map[string]bool{string(public): true}
-			if err := Verify(message, envelope.armor(), allowed); err != nil {
+			makeEnvelope := func(flags byte) signatureEnvelope {
+				details := []byte{flags, 0, 0, 0x12, 0x34} // big-endian counter
+				payload := append(sha256Bytes([]byte(application)), details...)
+				payload = append(payload, sha256Bytes(signed)...)
+				sig := ssh.Signature{Format: algo, Blob: sign(payload), Rest: details}
+				return signatureEnvelope{1, string(public), namespace, reserved, "sha512", ssh.Marshal(sig)}
+			}
+			key, err := ssh.ParsePublicKey(public)
+			if err != nil {
 				t.Fatal(err)
 			}
+			line := string(ssh.MarshalAuthorizedKey(key))
+			for _, tc := range []struct {
+				name, keys string
+				flags      byte
+				want       string
+			}{
+				{"presence", line, 0x01, ""},
+				{"missing presence", line, 0x04, "requires user presence"},
+				{"presence optional", "no-touch-required " + line, 0, ""},
+				{"missing verification", "verify-required " + line, 0x01, "requires user verification"},
+				{"presence and verification", "verify-required " + line, 0x05, ""},
+				{"verification alone", "no-touch-required,verify-required " + line, 0x04, ""},
+				{"verification still required", "verify-required,no-touch-required " + line, 0, "requires user verification"},
+				{"first matching entry", line + "no-touch-required " + line, 0, "requires user presence"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "agent_authorized_keys")
+					if err := os.WriteFile(path, []byte(tc.keys), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					allowed, err := sshx.LoadAuthorizedKeyOptions(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = Verify(message, makeEnvelope(tc.flags).armor(), allowed)
+					if tc.want == "" {
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+						t.Fatalf("Verify: %v, want %q", err, tc.want)
+					}
+				})
+			}
+			envelope := makeEnvelope(0x01)
+			allowed := map[string][]string{string(public): nil}
 			if _, err := exec.LookPath("ssh-keygen"); err == nil {
 				path := filepath.Join(t.TempDir(), "manifest.sig")
 				if err := os.WriteFile(path, envelope.armor(), 0o600); err != nil {
@@ -152,7 +192,7 @@ func TestSecurityKeySignatures(t *testing.T) {
 			}{
 				{"version", func(e *signatureEnvelope) { e.Version++ }},
 				{"hash algorithm", func(e *signatureEnvelope) { e.Hash = "sha1" }},
-				{"flags", func(e *signatureEnvelope) { e.Signature[len(e.Signature)-5] ^= 1 }},
+				{"flags", func(e *signatureEnvelope) { e.Signature[len(e.Signature)-5] ^= 4 }},
 				{"counter", func(e *signatureEnvelope) { e.Signature[len(e.Signature)-1] ^= 1 }},
 				{"trailing", func(e *signatureEnvelope) { e.Signature = append(e.Signature, 0) }},
 			} {
