@@ -168,7 +168,7 @@ function Start-Agent($argline) {
         return
     }
 
-    $action = New-ScheduledTaskAction -Execute $Binary -Argument $argline
+    $action = New-ScheduledTaskAction -Execute $Binary -Argument "$argline -windows-task"
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
         -MultipleInstances IgnoreNew `
@@ -514,8 +514,7 @@ if ($Rollback) {
     if (-not (Test-Path "$Binary.prev")) { Die "no previous binary saved at $Binary.prev" }
     Copy-Item -Force "$Binary.prev" "$Binary.rollback"
     Move-Item -Force "$Binary.rollback" $Binary
-    # The recorded version no longer describes what is on disk, so clear it or
-    # the next -Update would decide there was nothing to do.
+    # The recorded bootstrap build no longer describes what is on disk.
     $m.version = 'rolled-back'
     $m | ConvertTo-Json | Set-Content $Manifest
     Restart-Agent $m.args
@@ -525,39 +524,11 @@ if ($Rollback) {
 
 # ------------------------------------------------------------- update
 
-# This copy has the proxy's version frozen into it from install time and the
-# manifest holds that same value, so comparing them here would always report
-# "already current". Fetch what the proxy is serving now and hand over to it.
-#
-# Run as a scriptblock rather than as a file: executing a downloaded .ps1 is
-# subject to the execution policy, which on a default Windows install refuses
-# it -- and the whole point of the piped installer is that it does not need one
-# changed.
-if ($Update -and -not $env:MULTISSH_NO_REFETCH -and (Test-Path $Manifest)) {
-    $fetched = $null
-    try {
-        $fetched = (Invoke-WebRequest -Uri "$BaseUrl/install.ps1" -UseBasicParsing).Content
-    } catch {
-        Write-Host "could not reach $BaseUrl; continuing with this copy"
-    }
-    if ($fetched) {
-        $env:MULTISSH_NO_REFETCH = '1'
-        try {
-            & ([scriptblock]::Create($fetched)) -Update -Yes:$Yes
-        } finally {
-            Remove-Item Env:\MULTISSH_NO_REFETCH -ErrorAction SilentlyContinue
-        }
-        exit 0
-    }
-}
-
 $existing = Get-Manifest
-if ($existing -and -not $Reenroll) {
+if ($Update -or ($existing -and -not $Reenroll)) {
+    if (-not $existing) { Die "nothing installed here (no $Manifest)" }
+    if ($Reenroll) { Die '-Update and -Reenroll cannot be combined' }
     if ($NoTcpForwarding) { Die 'set -allow-tcp-forwarding=false in the existing agent startup arguments' }
-    if (-not $Update) {
-        Write-Host "already installed here ($($existing.canonical)); updating instead."
-        Write-Host "pass -Reenroll to enrol afresh; the host key, and so the name, is kept."
-    }
     # Agents before protocol v2 signed in with a separate identity key. The
     # binary from here on has no such key and no flag for it, and no proxy
     # from here on accepts one, so restarting it with the arguments recorded
@@ -567,30 +538,14 @@ if ($existing -and -not $Reenroll) {
     if ($existing.args -like '*-identity-cert*') {
         Die 'this machine was enrolled before agents signed in with their host key; an update cannot carry it over. Re-run the installer with -Reenroll: it keeps agent_host_key, so the name and users'' known_hosts entries stay valid.'
     }
-    if ($existing.ca -ne $CaKey) { Die 'this proxy has a different authority than the one enrolled with; refusing' }
-    if ($existing.version -eq $Version) { Write-Host "already current ($Version)"; exit 0 }
-    Download-Binary
-    $existing.version = $Version
-    $existing | ConvertTo-Json | Set-Content $Manifest
 
-    # Refresh the saved copy of this script before anything invokes it.
-    #
-    # It was only ever written at install time, so it aged while everything
-    # else was updated -- and the restart works by calling it. A copy from
-    # before -StartOnly existed was handed that switch, rejected it, and
-    # returned 1: the task ran, did nothing, and the agent stayed on the old
-    # binary with no indication why. Uninstall and rollback ran from the same
-    # stale copy.
-    try {
-        Invoke-WebRequest -Uri "$BaseUrl/install.ps1" `
-            -OutFile (Join-Path $StateDir 'manage.ps1') -UseBasicParsing
-    } catch {
-        Write-Host "warning: could not refresh manage.ps1; the restart may fail"
+    # The installed agent checks its configured channel and verifies the
+    # release with its local login keys. This script only queues the check.
+    $result = Invoke-Agent '-check-update'
+    if ($result.Code -ne 0) {
+        Die "could not request a signed update ($($result.Code)): $($result.Err)"
     }
-
-    Restart-Agent $existing.args
-    Write-Host "updated to $Version; keys and certificate untouched"
-    Warn-IfBlocked
+    Write-Host "signed update check requested; see $StateDir\agent.log"
     exit 0
 }
 

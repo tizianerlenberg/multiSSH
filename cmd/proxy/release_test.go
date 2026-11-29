@@ -89,7 +89,7 @@ func TestPublishAndServeRelease(t *testing.T) {
 	for _, path := range []string{
 		"/releases/stable/linux-amd64/",
 		"/releases/stable/linux-amd64/../../../manifest.json",
-		"/releases/stable/windows-amd64/manifest.json",
+		"/releases/stable/windows-arm64/manifest.json",
 		"/releases/other/linux-amd64/manifest.json",
 	} {
 		if w := request(path); w.Code != http.StatusNotFound {

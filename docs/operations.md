@@ -25,13 +25,17 @@ curl -fsSL https://multissh.example.com/install.sh | sudo sh          # linux, m
 irm https://multissh.example.com/install.ps1 | iex                    # windows, elevated
 ```
 
-Re-running the POSIX installer on an enrolled machine restarts the agent to
-check for a signed release. `--reenroll` requests fresh enrolment, keeping the host key and so the
-machine's name. Set startup
+Re-running the installer on an enrolled machine triggers a signed release
+check. On Linux and macOS it restarts the agent. On Windows it queues a check
+in the running agent. Pass `--reenroll` on POSIX or `-Reenroll` on Windows to
+enrol again while keeping the host key and machine name. Set startup
 options at enrolment by passing `--update-channel=beta` or `--no-self-update`
 to `install.sh`. On an existing Linux or macOS install, edit the systemd unit
 or launchd plist to pass `-update-channel=beta` or `-self-update=false` and
-restart the agent. Systems managed by Nix should set `-self-update=false`.
+restart the agent. On Windows, set the same startup flags in the `args` field
+of `manifest.json` in the state directory and apply them with the local
+`manage.ps1 -StartOnly` from a Windows session outside the tunnel. Systems
+managed by Nix should set `-self-update=false`.
 
 It asks two things — the machine's name, defaulting to `ms-` and the hostname
 (so it never shadows the machine's ordinary ssh name), and the
@@ -64,7 +68,7 @@ by `install.sh --help`.
 
 ### Update trust
 
-**Signed self-updates on Linux and macOS** trust only keys in the target's
+**Signed self-updates on Linux, macOS and Windows** trust only keys in the target's
 own `agent_authorized_keys`. The proxy stores and serves release files.
 A proxy compromise can hide or delay a release. Substituted files fail
 verification and older signed releases cannot lower the agent's version.
@@ -75,11 +79,30 @@ key. Use the workstation sweep once to migrate existing installations to
 the signed updater and replace older copies of `manage.sh`. Those older
 copies fetch and execute a script from the proxy.
 
-**Windows** still uses `manage.ps1 -Update`, which fetches and runs the
-installer from the proxy. This path trusts the proxy. Windows needs a
-signed update implementation that can replace the running executable, handle
-both the per-user scheduled task and machine-wide service, and recover if the
-candidate fails to register.
+**Windows** queues a signed check with the local `manage.ps1 -Update`.
+For the system service, run it in elevated PowerShell. For a user install,
+use that user's PowerShell and the user state directory.
+
+```powershell
+$m = Join-Path $env:ProgramData 'multiSSH\manage.ps1'
+# User scope: Join-Path $env:LOCALAPPDATA 'multiSSH\state\manage.ps1'
+& ([scriptblock]::Create((Get-Content $m -Raw))) -Update
+```
+
+Older Windows copies of `manage.ps1` fetch and execute a script from the
+proxy. An installation that still uses a separate identity key must first
+[migrate to host key authentication](#migrating-to-host-key-authentication-protocol-v2).
+For an installation that already uses host key authentication, build the
+current agent with `sh deploy/build.sh dist` on a trusted workstation.
+Transfer `dist/windows-amd64` and the current
+`cmd/proxy/scripts/install.ps1` over a trusted channel. From a local
+PowerShell, stop the `multissh-agent` service or the user task
+`multiSSH agent (<username>)`. Replace the installed `multissh-agent.exe`
+with the build and replace `manage.ps1` in the state directory with the
+current script. Keep the other state files, including any release floor.
+Run the new local script with `-StartOnly -Scope system` or
+`-StartOnly -Scope user` to apply the installed startup arguments and restart.
+The [Windows layout](windows.md) lists the install and state directories.
 
 ### Managing enrolment passwords
 
@@ -185,8 +208,8 @@ sh deploy/release.sh stable 101 ~/.ssh/release-key proxy-admin --promote
 ```
 
 Use a single increasing sequence of positive integers across both channels.
-The command builds the four Linux and macOS binaries and keeps them locally
-in `dist/signed-builds/<version>`. Promotion signs the same binaries'
+The command builds all five binaries, including `windows-amd64`, and keeps
+them locally in `dist/signed-builds/<version>`. Promotion signs the same binaries'
 manifests for stable. Keep the local builds for promotion and retries. Give
 any changed binary a new version.
 
@@ -206,9 +229,16 @@ version than that node's local floor.
 During a trial, existing sessions close and the candidate has three minutes to
 register. If startup or registration fails, the supervisor starts the
 previous binary again. The installed executable changes only after the
-candidate registers. The adjacent `multissh-agent.release-floor` file
-records versions already tried, including failures. Keep that file across
-restarts and operator rollbacks. Publish fixes with a higher version.
+candidate registers. On Windows, the supervisor renames the running image to
+`multissh-agent.exe.prev`, moves the registered candidate into place and lets
+the installed service or task restart it using the configured recovery action.
+If power is lost between those two renames and the installed path is missing,
+restore the `.prev` image to `multissh-agent.exe` and start the service or task.
+
+The adjacent release floor file (`multissh-agent.release-floor` on POSIX,
+`multissh-agent.exe.release-floor` on Windows) records versions already tried,
+including failures. Keep it across restarts and operator rollbacks. Publish
+fixes with a higher version.
 
 ### Workstation sweep
 
@@ -221,10 +251,10 @@ sh deploy/update-agents.sh multissh --yes    # do not ask about Windows
 ```
 
 **Windows targets are asked about one at a time** and skipped unless confirmed,
-including when there is no terminal to ask at. Updating one restarts it, and a
-restart that does not take leaves the machine offline — which for a rescue tool
-means losing the way back in. Linux and macOS restart through systemd or
-launchd and have not shown that problem, so they go without asking.
+including when there is no terminal to ask at. The sweep requests a signed
+check from the installed agent. Migrate older Windows agents first and publish
+the desired release to their configured channel. The sweep pushes the local
+build and installer to Linux and macOS targets.
 
 Every step is bounded and a machine that does not answer is **skipped**, not
 allowed to stall the sweep — unreachable targets are the normal state for this

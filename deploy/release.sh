@@ -53,7 +53,7 @@ hash_file() {
     printf '%s\n' "${line%% *}"
 }
 
-platforms="linux-amd64 linux-arm64 darwin-amd64 darwin-arm64"
+platforms="linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64"
 mkdir "$work/files"
 for platform in $platforms; do
     [ -f "$builds/$platform" ] || die "missing saved build $builds/$platform"
@@ -83,7 +83,7 @@ tmp=$(mktemp -d "$root/.upload.XXXXXXXX")
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
 tar -xf - -C "$tmp"
-for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do
     from=$tmp/$platform
     to=$root/$platform
     mkdir -p "$to"

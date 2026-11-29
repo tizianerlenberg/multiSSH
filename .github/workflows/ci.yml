@@ -30,8 +30,7 @@ jobs:
       - name: test
         run: go test -race -timeout 10m ./...
 
-  # Windows and macOS are built but never run, so at minimum they must keep
-  # compiling -- an agent that does not build is one nobody can install.
+  # Build every distributed agent, including platforms without native tests.
   cross-compile:
     runs-on: ubuntu-latest
     steps:
@@ -41,6 +40,15 @@ jobs:
           go-version-file: go.mod
       - run: sh deploy/build.sh dist
       - run: ls -l dist
+
+  windows-updates:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -v -run 'Test(WindowsRelease|ReplaceWindowsRelease)' ./cmd/agent
 
   scripts:
     runs-on: ubuntu-latest

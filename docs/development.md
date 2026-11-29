@@ -61,6 +61,7 @@ release from the workstation), and `authorize.sh` (push a curated login-key
 set to targets, each change confirmed).
 
 CI runs `gofmt`, `go vet`, `go test -race`, a cross-compile of all five
-platforms, `sh -n` and `shellcheck` over the installer, and a PowerShell parse
-check of `install.ps1` — the last of these because the Windows path has never
-been run on real hardware, so a parse is the only guard it has.
+platforms, `sh -n` and `shellcheck` over the shell scripts, and a PowerShell
+parse check of `install.ps1`. A native Windows job exercises worker startup,
+promotion of a running image and the registration timeout. The installer
+service and scheduled task are covered by script assertions.
