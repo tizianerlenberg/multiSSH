@@ -140,3 +140,33 @@ func TestLoadAuthorizedKeysRefusesUnsupportedOptions(t *testing.T) {
 		t.Errorf("release refusals = %v, want 5", refused)
 	}
 }
+
+// Every supported option is a flag. A supported name with a value must count
+// as unsupported: the release check matches the whole option string, so a
+// key written as verify-required=yes would otherwise be accepted and lose user
+// verification in silence.
+func TestUnsupportedOptionsRefusesValuesOnFlags(t *testing.T) {
+	for _, tc := range []struct {
+		set       string
+		supported []string
+		options   []string
+		want      []string
+	}{
+		{"login", LoginOptions, []string{"no-touch-required"}, nil},
+		{"login", LoginOptions, []string{"No-Touch-Required"}, nil},
+		{"login", LoginOptions, []string{"no-touch-required=x"}, []string{"no-touch-required="}},
+		{"login", LoginOptions, []string{"no-touch-required="}, []string{"no-touch-required="}},
+		{"login", LoginOptions, []string{"verify-required"}, []string{"verify-required"}},
+		{"login", LoginOptions, []string{"verify-required=x"}, []string{"verify-required"}},
+		{"release", ReleaseOptions, []string{"no-touch-required", "verify-required"}, nil},
+		{"release", ReleaseOptions, []string{"VERIFY-REQUIRED"}, nil},
+		{"release", ReleaseOptions, []string{"verify-required=yes"}, []string{"verify-required="}},
+		{"release", ReleaseOptions, []string{"no-touch-required=x", "verify-required"}, []string{"no-touch-required="}},
+		{"release", ReleaseOptions, []string{`command="/bin/true"`}, []string{"command"}},
+	} {
+		got := unsupportedOptions(tc.options, tc.supported)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("%s set, options %q: unsupported = %q, want %q", tc.set, tc.options, got, tc.want)
+		}
+	}
+}

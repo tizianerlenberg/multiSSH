@@ -192,16 +192,22 @@ func LoadAuthorizedKeyOptions(path string, supported []string) (map[string][]str
 
 // unsupportedOptions returns the names of the options not in supported. Option
 // names are case-insensitive, as in OpenSSH; a value after "=" is not part of
-// the name.
+// the name. Every supported option is a flag, so a supported name that carries
+// a value (verify-required=x) is unsupported too and reported as "name=": the
+// release check matches the whole option string, and such a key would
+// otherwise lose its restriction in silence.
 func unsupportedOptions(options, supported []string) []string {
 	var bad []string
 	for _, option := range options {
-		name, _, _ := strings.Cut(option, "=")
+		name, _, hasValue := strings.Cut(option, "=")
 		name = strings.ToLower(strings.TrimSpace(name))
 		ok := false
 		for _, s := range supported {
 			if name == s {
-				ok = true
+				ok = !hasValue
+				if hasValue {
+					name += "="
+				}
 				break
 			}
 		}

@@ -89,6 +89,11 @@ unrestricted duplicate cannot undo the restriction.
 | `verify-required` | key refused, the user-verification flag cannot be checked at login | honoured |
 | anything else | key refused | key refused |
 
+Both supported options are flags. Written with a value
+(`verify-required=yes`, `no-touch-required=x`) they count as unsupported and
+the key is refused, logged as `unsupported option verify-required=` with the
+value left out.
+
 A release signing key carrying `verify-required` therefore cannot also log in
 with the same line; give it a separate key for logging in. The installers copy
 the proxy's `users_authorized_keys` verbatim and add no options of their own,
