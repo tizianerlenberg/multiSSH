@@ -43,7 +43,7 @@ func TestPublishAndServeRelease(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("MULTISSH_RELEASE_BUILDS", builds)
 	t.Setenv("MULTISSH_RELEASE_DIST", dist)
-	allowed, err := sshx.LoadAuthorizedKeyOptions(key + ".pub")
+	allowed, _, err := sshx.LoadAuthorizedKeyOptions(key+".pub", sshx.ReleaseOptions)
 	if err != nil {
 		t.Fatal(err)
 	}

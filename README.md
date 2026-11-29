@@ -193,6 +193,9 @@ go build -o agent ./cmd/agent
 
 `users_authorized_keys` is a normal `authorized_keys` listing who may use the
 proxy at all. There is no list of agents: they present certificates instead.
+Per-key options such as `command=` or `from=` are not implemented, so a key
+carrying one is refused rather than let in unrestricted; see
+[authorized_keys options](docs/security.md#authorized_keys-options).
 
 ```bash
 ./proxy -user-addr :2022 -agent-addr 127.0.0.1:8080

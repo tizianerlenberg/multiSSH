@@ -67,6 +67,39 @@ the request can be decoded. The request travels inside the encrypted
 client-to-agent session. The proxy continues to route only to registered
 agents by label. The agent refuses remote forwarding (`ssh -R`).
 
+### authorized_keys options
+
+`users_authorized_keys` and `agent_authorized_keys` use the OpenSSH format,
+but neither the proxy nor the agent implements OpenSSH's per-key options
+(`command=`, `from=`, `restrict`, `no-pty`, `permitopen=` and the rest).
+Honouring only the key of such a line would grant more than it says: a key
+written as `command="..."` would get a full shell, one limited with `from=`
+would work from anywhere. So both fail closed: a key with an option that is
+not supported is **refused for login**, and the refusal is logged with the
+line number, the key's fingerprint and the option's name (never its value),
+for example `line 3: key SHA256:... refused: unsupported option command`. The
+proxy logs it when it loads the file, at start and on `SIGHUP`; the agent on
+every connection, since it re-reads the file each time. If any line for a key
+carries an unsupported option, every line for that key is refused, so an
+unrestricted duplicate cannot undo the restriction.
+
+| Option | Login (proxy and agent) | Release signatures (agent) |
+|---|---|---|
+| `no-touch-required` | accepted, not honoured: a security key must always be touched to log in | honoured |
+| `verify-required` | key refused, the user-verification flag cannot be checked at login | honoured |
+| anything else | key refused | key refused |
+
+Both supported options are flags. Written with a value
+(`verify-required=yes`, `no-touch-required=x`) they count as unsupported and
+the key is refused, logged as `unsupported option verify-required=` with the
+value left out.
+
+A release signing key carrying `verify-required` therefore cannot also log in
+with the same line; give it a separate key for logging in. The installers copy
+the proxy's `users_authorized_keys` verbatim and add no options of their own,
+and `deploy/authorize.sh` refuses a keys file with options on any line before
+it reads or writes a target.
+
 ### Two names per target
 
 ```
@@ -336,6 +369,10 @@ first of them:
 - release verification accepts OpenSSH signatures, including both security-key
   formats, and rejects altered manifests or signatures, other namespaces,
   unknown keys, ineligible versions or platforms, and binary hash mismatches
+- an authorized_keys line with an option that is not implemented makes the
+  key unusable for login on the proxy and on the agent, with a log line naming
+  the option; release keys keep `no-touch-required` and `verify-required` and
+  refuse any other option; `deploy/authorize.sh` refuses to push options
 
 The operational properties:
 

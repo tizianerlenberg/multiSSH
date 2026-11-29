@@ -282,3 +282,45 @@ func TestAuthorizeIgnoresConPTYNoise(t *testing.T) {
 		t.Errorf("file was rewritten:\n%q", got)
 	}
 }
+
+// Targets refuse a login key whose line carries an option, so authorize.sh must
+// refuse to push one, before it touches any target, rather than lock a key out.
+func TestAuthorizeRefusesKeysWithOptions(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	agentDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keyA := "ssh-ed25519 AAAAonekeyAAAA alice@laptop"
+	authFile := filepath.Join(agentDir, "agent_authorized_keys")
+	if err := os.WriteFile(authFile, []byte(keyA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keysFile := filepath.Join(dir, "want")
+	want := "# curated\n" + keyA + "\n" + `command="/bin/true" ssh-ed25519 AAAAtwokeyBBBB bob@desktop` + "\n"
+	if err := os.WriteFile(keysFile, []byte(want), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shim := filepath.Join(dir, "ssh")
+	writeSSHShim(t, shim, agentDir)
+
+	cmd := exec.Command("sh", repoFile(t, "deploy/authorize.sh"), "proxy", keysFile, "--yes")
+	cmd.Env = append(os.Environ(), "MULTISSH_SSH="+shim, "MULTISSH_YES=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("authorize.sh pushed a key with options:\n%s", out)
+	}
+	if !strings.Contains(string(out), "line(s) 3 carry options") {
+		t.Errorf("output does not name the offending line:\n%s", out)
+	}
+	got, err := os.ReadFile(authFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != keyA+"\n" {
+		t.Errorf("the target's keys changed:\n%s", got)
+	}
+}

@@ -407,11 +407,14 @@ func serveEmbedded(ch ssh.Channel, hostSigner ssh.Signer, authKeys string, tunne
 		log.Printf("tunnel opened at protocol %s, above this agent's %s; serving it anyway",
 			sshx.DescribeProtocol(tunnelVersion), sshx.DescribeProtocol(sshx.ProtocolVersion))
 	}
-	allowed, err := sshx.LoadAuthorizedKeys(authKeys)
+	allowed, refused, err := sshx.LoadAuthorizedKeys(authKeys)
 	if err != nil {
 		log.Printf("authorized_keys: %v", err)
 		ch.Close()
 		return
+	}
+	for _, r := range refused {
+		log.Printf("authorized_keys: %s: %s", authKeys, r)
 	}
 
 	cfg := &ssh.ServerConfig{
