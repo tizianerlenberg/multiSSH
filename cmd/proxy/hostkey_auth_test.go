@@ -319,11 +319,11 @@ func TestUpdateRefusesAnInstallFromBeforeHostKeyAuth(t *testing.T) {
 	}
 
 	ps := withoutComments(powershellInstaller(t))
-	guard := strings.Index(ps, "if ($existing.args -like '*-identity-cert*')")
-	update := strings.Index(ps, "if ($existing -and -not $Reenroll) {")
-	download := strings.Index(ps[max(update, 0):], "Download-Binary")
-	if guard < 0 || update < 0 || download < 0 || guard < update || guard > update+download {
-		t.Error("the PowerShell update does not refuse a pre-v2 install before downloading")
+	update := section(t, ps, `^if \(\$Update -or \(`, `^\}`)
+	guard := strings.Index(update, "if ($existing.args -like '*-identity-cert*')")
+	request := strings.Index(update, "Invoke-Agent '-check-update'")
+	if guard < 0 || request < 0 || guard > request || !strings.Contains(update[guard:request], "Die 'this machine was enrolled") {
+		t.Error("the PowerShell update does not refuse a pre-v2 install before requesting an update")
 	}
 }
 

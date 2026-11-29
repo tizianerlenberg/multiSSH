@@ -16,11 +16,8 @@ cd "$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 
 mkdir -p "$OUT"
 
-TARGETS="linux-amd64 linux-arm64 darwin-amd64 darwin-arm64"
+TARGETS="linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64"
 RELEASE_VERSION=${2:-}
-if [ -z "$RELEASE_VERSION" ]; then
-    TARGETS="$TARGETS windows-amd64"
-fi
 
 for target in $TARGETS; do
     os=${target%-*}

@@ -77,7 +77,7 @@ func main() {
 		logFile            = flag.String("log", "", "append logs to this file instead of stderr")
 		hsTimeout          = flag.Duration("handshake-timeout", embeddedHandshakeTimeout, "how long a tunnel may stay silent before the embedded server closes it")
 		allowTCPForwarding = flag.Bool("allow-tcp-forwarding", true, "allow authenticated users to forward TCP connections from this agent")
-		selfUpdate         = flag.Bool("self-update", true, "check for signed updates on Linux and macOS")
+		selfUpdate         = flag.Bool("self-update", true, "check for signed updates")
 		updateChannel      = flag.String("update-channel", "stable", "signed update channel: stable or beta")
 
 		// Removed in protocol v2. Still parsed, so that a service installed

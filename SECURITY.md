@@ -35,10 +35,9 @@ lists them with their impact.
 
 The two that account for most of what a reader will notice:
 
-- **Windows and older installers have a proxy-trusting update path.**
-  `manage.ps1 -Update` and older copies of `manage.sh --update` fetch and run
-  an installer from the proxy. Linux and macOS installations with the current
-  agent and management script verify signed self-updates against the local
+- **Bootstrap and legacy management scripts trust the proxy.** Older copies of
+  `manage.ps1` and `manage.sh` fetch and run code from the proxy. Current Linux,
+  macOS and Windows agents verify signed self-updates against their local
   `agent_authorized_keys`. See [Update trust](docs/operations.md#update-trust).
 - **There is no per-user access control.** Any key in `users_authorized_keys`
   reaches every registered target.

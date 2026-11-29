@@ -33,15 +33,17 @@ without the proxy.
 
 ## How signed updates recover from a failed start
 
-On Linux and macOS, the agent's service process supervises its registration
+The agent's service or scheduled task process supervises its registration
 worker. The supervisor verifies and stages the candidate beside the installed
 binary, stops the old worker, and starts the candidate as a trial. It keeps
 the installed path bootable during the trial and watches a private pipe for
 the candidate's first successful registration. A failed start, timeout or
 interrupted trial therefore leaves the previous binary ready to start. On
 success, the supervisor saves the outgoing binary as `.prev` and renames the
-candidate into place. It then re-executes the service process in place so
-the supervisor also runs the updated build.
+candidate into place. On Linux and macOS it re-executes the service process
+in place. On Windows it moves the running image out of the way first, then
+uses the installed service or task's restart-on-failure action to reload the
+supervisor.
 
 The proxy answers the existing SSH keepalive after inserting the agent into
 its registry. The agent uses the reply to confirm registration. Releases ride

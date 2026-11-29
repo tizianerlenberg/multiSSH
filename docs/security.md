@@ -32,7 +32,7 @@ means such a substitution trips the usual `HOST KEY CHANGED` warning.
 A compromised proxy therefore cannot read your sessions and cannot impersonate
 a target to you — a substituted host key trips the `HOST KEY CHANGED` warning.
 
-A compromised proxy can deny access or withhold releases. Linux and macOS
+A compromised proxy can deny access or withhold releases. Linux, macOS and Windows
 agents accept self-updates signed in the `multissh-release` SSHSIG namespace
 by a key in their own `agent_authorized_keys`. They verify the signed
 channel, platform, version and binary SHA-256, and reject versions at or
@@ -41,9 +41,8 @@ commands with the agent's OS privileges. The proxy's user keys and CA play
 no role in release verification. A failed candidate leaves the previous
 binary installed and consumes its version to prevent repeated failed trials.
 
-Bootstrap and the legacy Windows update path still execute code obtained from
-the proxy. Older POSIX management scripts also trust the proxy until migrated
-via a workstation push. See [Update trust](operations.md#update-trust).
+Bootstrap and older copies of the management scripts can execute code from
+the proxy. See [Update trust](operations.md#update-trust) for migration.
 
 ### TCP forwarding
 
@@ -329,6 +328,8 @@ The operational properties:
 - a signed update registers over loopback and becomes the installed binary.
   A candidate that cannot start leaves the known-good build installed and the
   agent reconnects with it
+- on Windows CI, a registered trial replaces a running image by renaming it,
+  and a trial that times out leaves the previous image installed
 - several regressions are frozen against their original shapes, including two
   that were invisible in exactly the configuration first tested — one build
   served, one request made — and only appeared in the shape a real deployment
@@ -385,10 +386,10 @@ and POSIX update paths** described under [Update trust](operations.md#update-tru
 | 🔴 | The agent is **not code signed**. On Windows with Smart App Control enforced it can be blocked from starting, which shows up only as scheduled task result `0x800704C7` and an agent that never reconnects. | The installer strips the Mark of the Web and warns when Smart App Control is on. A real fix needs a code-signing certificate. |
 | 🟡 | Windows: a machine-wide install is a real service; a user install is a scheduled task, because creating a service needs rights a user does not have. | The user-scope agent restarts three times on failure and stops when you log out. |
 | 🟡 | `wss://` to a bare IP does not override TLS SNI, so `-proxy-host` alone is not enough to bypass DNS over TLS. | Works for `ws://` behind a TLS-terminating reverse proxy; direct `wss://` needs a resolvable name. |
-| 🟡 | Processes a session starts survive disconnect, on both platforms. | Deliberate on Unix, as under a normal sshd. On Windows a Job Object would fix it, but it killed the self-update halfway through and had to come out; the way back is to move the restart out of the session. |
+| 🟡 | Processes a session starts survive disconnect, on both platforms. | Deliberate on Unix, as under a normal sshd. On Windows a Job Object would fix it, but it interrupted the original script-based restart. The signed updater now runs its trial outside the SSH session. |
 | 🟡 | Everyone with a user key reaches every target. No ACLs. | Fine for one operator; wrong the moment a second key is added for someone else. |
 | 🟡 | Proxy configuration is entirely flags, held in the systemd unit. | `install-proxy.sh` writes the unit once and never overwrites it, so changes are edited on the server. |
-| 🟡 | A stable release rolls out automatically on Linux and macOS. | Use beta to test before promotion. Automatic rollback covers builds that fail to register within three minutes. A regression that still registers needs a corrective release with a higher version. |
-| 🟡 | **Windows updates and older `manage.sh` copies trust the proxy.** | The current Linux/macOS management script triggers a signed check. Migrate older POSIX installs using the workstation sweep. Windows still downloads and runs the installer from the proxy. See [Update trust](operations.md#update-trust). |
+| 🟡 | A stable release rolls out automatically on Linux, macOS and Windows. | Use beta to test before promotion. Automatic rollback covers builds that fail to register within three minutes. A regression that still registers needs a corrective release with a higher version. |
+| 🟡 | **Bootstrap and legacy management scripts trust the proxy.** | Current management scripts trigger signed checks. Older Windows and POSIX installations need a one-time migration, including replacement of the saved management script. See [Update trust](operations.md#update-trust). |
 | 🟡 | Revocation is **per-proxy**: `-revoke` on the primary does not reach a standby, which enforces its own list. | Matters only if you run standbys. Until then, moot; when you do, copy `revoked_keys` across as part of revoking. |
 | ⚪ | A machine that enrolled but never once connected is invisible to the proxy — enrolment writes nothing there. | The installer reports success on the target instead. |

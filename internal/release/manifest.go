@@ -19,7 +19,7 @@ func IsDigest(s string) bool { return digest.MatchString(s) }
 
 func IsChannel(s string) bool { return s == "stable" || s == "beta" }
 
-var platforms = [...]string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"}
+var platforms = [...]string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64"}
 
 func Platforms() []string { return platforms[:] }
 

@@ -111,18 +111,22 @@ func (s releaseSource) candidate(ctx context.Context, channel, platform, keys, e
 	if err := release.Verify(manifest, signature, allowed); err != nil {
 		return m, "", err
 	}
-	staged, err := s.download(ctx, m.SHA256, filepath.Dir(exe))
+	staged, err := s.download(ctx, m.SHA256, filepath.Dir(exe), platform == "windows-amd64")
 	return m, staged, err
 }
 
-func (s releaseSource) download(ctx context.Context, digest, dir string) (path string, err error) {
+func (s releaseSource) download(ctx context.Context, digest, dir string, windows bool) (path string, err error) {
 	body, err := s.get(ctx, digest)
 	if err != nil {
 		return "", err
 	}
 	defer body.Close()
 
-	f, err := os.CreateTemp(dir, ".multissh-release-*")
+	pattern := ".multissh-release-*"
+	if windows {
+		pattern += ".exe"
+	}
+	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return "", err
 	}

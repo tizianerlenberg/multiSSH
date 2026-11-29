@@ -27,9 +27,8 @@
 # the promise this path is built on: the code that runs came from here, not
 # from the proxy.
 #
-# Windows still updates the old way -- the target fetches from the proxy -- which
-# trusts the proxy for that hop. That path is unverified on real hardware here;
-# until it is, it stays as it was, and is asked about one machine at a time.
+# Windows asks the installed agent to check its signed channel. Older agents
+# need a local migration before the sweep can request a check.
 #
 # Windows targets are asked about one at a time and skipped unless confirmed.
 # Updating one restarts it, and if that restart does not take, the machine goes
@@ -51,7 +50,7 @@
 #   MULTISSH_DIST      directory of local agent builds to push      (default dist)
 #   MULTISSH_INSTALLER installer to push and run on the target
 #                      (default cmd/proxy/scripts/install.sh in this checkout)
-#   MULTISSH_WAIT      seconds to wait for a machine to come back  (default 120)
+#   MULTISSH_WAIT      seconds to wait for a machine to come back  (default 120 POSIX, 480 Windows)
 #   MULTISSH_TIMEOUT   seconds to allow the update command itself   (default 90)
 #   MULTISSH_DEADLINE  seconds for the whole sweep                  (default 1800)
 #   MULTISSH_STOP      set to 1 to stop at the first failure instead of skipping
@@ -223,15 +222,25 @@ exit $rc'
 }
 
 WINDOWS_UPDATE='$ErrorActionPreference = "Stop"
-$ProgressPreference = "SilentlyContinue"
-foreach ($d in @("$env:ProgramData\multiSSH", "$env:LOCALAPPDATA\multiSSH\state")) {
-    $m = Join-Path $d "manage.ps1"
-    if (Test-Path $m) { & ([scriptblock]::Create((Get-Content $m -Raw))) -Update -Yes; exit 0 }
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($sid -eq "S-1-5-18") {
+    $dir = Join-Path $env:ProgramFiles "multiSSH"
+} else {
+    $dir = Join-Path $env:LOCALAPPDATA "multiSSH"
 }
-Write-Host "no multissh-agent install found on this machine"
-exit 1'
+$binary = Join-Path $dir "multissh-agent.exe"
+if (-not (Test-Path -LiteralPath $binary)) {
+    Write-Host "no multissh-agent install found for this scope"
+    exit 1
+}
+$p = Start-Process -FilePath $binary -ArgumentList "-check-update" -Wait -PassThru
+if ($p.ExitCode -ne 0) {
+    Write-Host "could not request a signed update; check that the installed agent supports it"
+    exit 1
+}
+Write-Host "signed update check requested"
+exit 0'
 
-# windows_update_command is the old, proxy-fetch path, kept only for Windows.
 windows_update_command() {
     printf "\$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));Invoke-Expression \$s" \
         "$(b64 "$WINDOWS_UPDATE")"
@@ -379,12 +388,15 @@ for entry in $TODO; do
     strip_pty() { tr -d '\r' | sed -e 's/\x1b\][^\x07]*\x07//g' -e 's/\x1b\[[0-9;?]*[a-zA-Z]//g' -e 's/^/    /'; }
 
     if [ "$platform" = windows ]; then
-        # The old path: the target fetches from the proxy. Left as-is until the
-        # pushed path is proven on real Windows.
-        if ! run_bounded "$CMD_TIMEOUT" \
+        if result=$(run_bounded "$CMD_TIMEOUT" \
                 $SSH $SSHOPTS -J "$PROXY" -o StrictHostKeyChecking=accept-new \
-                "update@$name" "$(windows_update_command)" 2>&1 | strip_pty; then
-            echo "    (command ended early -- checking whether it took anyway)"
+                "update@$name" "$(windows_update_command)" 2>&1); then
+            printf '%s\n' "$result" | strip_pty
+        else
+            printf '%s\n' "$result" | strip_pty
+            FAILED="$FAILED $name"
+            if [ -n "$STOP" ]; then break; fi
+            continue
         fi
     else
         # The trusted path: detect the architecture, push the matching local
@@ -419,7 +431,11 @@ for entry in $TODO; do
     # indistinguishable from a hang, which is how a slow failure came to look
     # like a broken script.
     started=$(date +%s)
-    until_ts=$(( started + WAIT_SECONDS ))
+    wait_seconds=$WAIT_SECONDS
+    if [ "$platform" = windows ]; then
+        wait_seconds=${MULTISSH_WAIT:-480}
+    fi
+    until_ts=$(( started + wait_seconds ))
     ok=
     stale_since=
     while :; do
@@ -434,7 +450,7 @@ for entry in $TODO; do
         # spent learning nothing.
         if [ "$state" = OUTDATED ]; then
             [ -n "$stale_since" ] || stale_since=$now
-            if [ $(( now - stale_since )) -ge "$STALE_VERDICT" ]; then break; fi
+            if [ "$platform" != windows ] && [ $(( now - stale_since )) -ge "$STALE_VERDICT" ]; then break; fi
         else
             stale_since=
         fi
@@ -447,7 +463,7 @@ for entry in $TODO; do
         # Rewriting one line is for a terminal. Piped to a file or a log, a
         # carriage return is just a character, so say it once and be quiet.
         if [ -t 1 ]; then
-            printf '\r    %s (%ss of %ss)   ' "$what" "$elapsed" "$WAIT_SECONDS"
+            printf '\r    %s (%ss of %ss)   ' "$what" "$elapsed" "$wait_seconds"
         elif [ "$elapsed" -eq 0 ]; then
             printf '    %s...\n' "$what"
         fi
@@ -460,15 +476,14 @@ for entry in $TODO; do
     if [ -n "$ok" ]; then
         echo "    now current"
         DONE="$DONE $name"
-    elif [ -n "$stale_since" ]; then
-        echo "    it is connected but still running the old build: the new binary" >&2
-        echo "    was installed and the restart did not take effect." >&2
-        echo "    On Windows check whether the restart task ran:" >&2
-        echo "      Get-ScheduledTaskInfo -TaskName 'multiSSH agent restart'" >&2
+    elif [ "$platform" != windows ] && [ -n "$stale_since" ]; then
+        echo "    it is connected but still running the old build" >&2
         FAILED="$FAILED $name"
     else
-        echo "    did NOT come back current within ${WAIT_SECONDS}s" >&2
-        echo "    the previous binary is still on that machine: --rollback" >&2
+        echo "    did NOT come back current within ${wait_seconds}s" >&2
+        if [ "$platform" = windows ]; then
+            echo "    check agent.log for signed update results" >&2
+        fi
         FAILED="$FAILED $name"
         if [ -n "$STOP" ]; then
             echo

@@ -381,24 +381,11 @@ func TestPowerShellUsesRegisterScheduledTask(t *testing.T) {
 		"New-ScheduledTaskAction",
 		"-ExecutionTimeLimit ([TimeSpan]::Zero)", // or the agent dies after three days
 		"-RestartCount",
+		"-windows-task",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("install.ps1 does not use %s", want)
 		}
-	}
-}
-
-// Executing a downloaded .ps1 is subject to the execution policy, which a
-// default Windows install refuses -- and not needing one changed is the whole
-// point of the piped installer. The re-fetch must run as a scriptblock.
-func TestPowerShellRefetchAvoidsTheExecutionPolicy(t *testing.T) {
-	script := powershellInstaller(t)
-
-	if !strings.Contains(script, "[scriptblock]::Create($fetched)") {
-		t.Error("the re-fetched installer is not run as a scriptblock; the execution policy would refuse a downloaded file")
-	}
-	if strings.Contains(script, "& $fresh") {
-		t.Error("the re-fetched installer is invoked as a file path")
 	}
 }
 
@@ -890,31 +877,22 @@ func TestPowerShellSwapSurvivesALockedPreviousBinary(t *testing.T) {
 	}
 }
 
-// Regression. manage.ps1 was written only at install time, so it aged while
-// everything else was updated -- and the restart works by invoking it. A copy
-// from before -StartOnly existed was handed that switch, rejected it, and
-// returned 1: the scheduled task ran, did nothing, and the agent stayed on the
-// old binary with nothing anywhere saying why. Uninstall and rollback ran from
-// the same stale copy.
-func TestPowerShellRefreshesTheSavedScriptOnUpdate(t *testing.T) {
+// An installed agent and the local login keys own the signed update.
+func TestPowerShellRequestsSignedUpdate(t *testing.T) {
 	script := withoutComments(powershellInstaller(t))
-
-	refresh := strings.Index(script, `-OutFile (Join-Path $StateDir 'manage.ps1')`)
-	if refresh < 0 {
-		t.Fatal("manage.ps1 is never written")
+	body := section(t, script, `^if \(\$Update -or \(`, `^\}`)
+	for _, want := range []string{"Invoke-Agent '-check-update'", "$result.Code -ne 0", "exit 0"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("signed update path is missing %q", want)
+		}
 	}
-	// Twice: once on install, once on update.
-	if strings.Count(script, `-OutFile (Join-Path $StateDir 'manage.ps1')`) < 2 {
-		t.Error("manage.ps1 is only written at install time, so it goes stale while the agent is updated")
+	for _, unwanted := range []string{"Invoke-WebRequest", "Download-Binary", "Restart-Agent", "manage.ps1"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("signed update path uses %q", unwanted)
+		}
 	}
-
-	body := section(t, script, `^\$existing = Get-Manifest`, `^\}`)
-	saved := strings.Index(body, "manage.ps1")
-	restart := strings.Index(body, "Restart-Agent")
-	if saved < 0 {
-		t.Error("the update path does not refresh manage.ps1")
-	} else if restart >= 0 && saved > restart {
-		t.Error("manage.ps1 is refreshed after the restart is scheduled; the restart would still run the stale copy")
+	if strings.Contains(script, "MULTISSH_NO_REFETCH") {
+		t.Error("installer still supports fetching and executing a proxy-provided update")
 	}
 }
 
@@ -1012,8 +990,7 @@ func TestPowerShellReplacesTheStateDirAcl(t *testing.T) {
 }
 
 // update-agents.sh pushes the binary over sftp for POSIX targets and installs
-// it with MULTISSH_UPDATE_FROM, and keeps Windows on the old proxy-fetch path
-// until the pushed one is proven on real hardware.
+// it with MULTISSH_UPDATE_FROM. Windows requests a local signed check.
 func TestUpdateAgentsPushesRatherThanFetches(t *testing.T) {
 	data, err := os.ReadFile("../../deploy/update-agents.sh")
 	if err != nil {
@@ -1038,8 +1015,12 @@ func TestUpdateAgentsPushesRatherThanFetches(t *testing.T) {
 	if strings.Contains(s, `sh "$d/manage.sh" --update`) {
 		t.Error("the pushed update still runs the target's saved manage.sh, so it inherits that copy's age")
 	}
-	if !strings.Contains(s, "windows_update_command") {
-		t.Error("the Windows proxy-fetch path was removed; it must stay until the pushed path is proven on Windows")
+	windows := section(t, s, "^WINDOWS_UPDATE=", "^exit 0'")
+	if !strings.Contains(windows, `"-check-update"`) {
+		t.Error("the Windows sweep does not request a signed check")
+	}
+	if strings.Contains(windows, "manage.ps1") || strings.Contains(windows, "Invoke-WebRequest") {
+		t.Error("the Windows sweep can still execute a proxy-served installer")
 	}
 	// The binary must move over sftp (a raw channel), never through the exec
 	// PTY, which would corrupt the bytes.

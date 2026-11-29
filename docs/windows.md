@@ -7,7 +7,7 @@ scopes differ. See the [README](../README.md) for the overview.
 
 ### What you get on Windows
 
-The agent runs as a scheduled task under **SYSTEM**, so the machine is
+The machine-wide agent runs as a Windows service under **SYSTEM**, so the machine is
 reachable before anyone logs in — which is the whole point for a rescue tool.
 The shell you get is PowerShell running as SYSTEM, and that is a genuinely
 different account from yours, not merely an elevated one:
@@ -25,8 +25,8 @@ different account from yours, not merely an elevated one:
 
 If you would rather have a session as **yourself**, install a second agent in
 user scope. Both can run side by side — the SYSTEM one is the rescue path, the
-user one is the comfortable one, and they keep separate directories, keys and
-scheduled tasks:
+user one is the comfortable one, and they keep separate directories and keys. The user agent runs from a
+scheduled task when you log in:
 
 ```powershell
 # in a NORMAL (unelevated) PowerShell -- no flag needed
@@ -38,6 +38,14 @@ Scope follows elevation, as it does on Linux: an elevated shell installs for
 the machine, anyone else installs for themselves. The confirmation prompt names
 the scope it picked and why, so `-Scope` is only for overriding it — installing
 for yourself *from* an elevated shell, say.
+
+| Scope | Executable directory | State directory |
+|---|---|---|
+| System service | `%ProgramFiles%\multiSSH` | `%ProgramData%\multiSSH` |
+| User task | `%LOCALAPPDATA%\multiSSH` | `%LOCALAPPDATA%\multiSSH\state` |
+
+See [Update trust](operations.md#update-trust) for signed update checks and
+migration from older management scripts.
 
 When the other scope is already installed, the suggested name avoids the one it
 holds — `winbox-user` beside `winbox` — because both agents can ask for a

@@ -134,7 +134,7 @@ flowchart TB
 | ④ | proxy → agent | a new channel *inside* ②, spliced onto ① | per connection |
 | ⑤ | you → proxy host | the proxy binary and the agent builds it serves | when you deploy |
 | ⑥ | you → agent | an operator-pushed agent binary, end-to-end through ① and ④ | during a manual rollout |
-| ⑦ | agent → proxy | a signed agent release | after registration and periodically on Linux and macOS |
+| ⑦ | agent → proxy | a signed agent release | after registration and periodically on Linux, macOS and Windows |
 
 Note which arrows never exist: nothing ever dials the target, and the proxy
 never dials anything at all. In ⑥ the binary travels through the tunnel
@@ -231,12 +231,12 @@ certificate the proxy issued on that key, the proxy's CA public key, and an
 start if its certificate is not on its own host key, or names a machine the
 host key does not match.
 
-Linux and macOS agents check for signed releases after registration and about
+Linux, macOS and Windows agents check for signed releases after registration and about
 every six hours. The default channel is `stable`. Set `-update-channel=beta`
 to opt in or `-self-update=false` to disable checks. The agent verifies the
 manifest with its own `agent_authorized_keys` and keeps the previous binary
 if the candidate fails to register. See [updating agents](docs/operations.md#updating-agents)
-for publishing, installer options, and the Windows update procedure.
+for publishing, update settings and how to migrate older installations.
 
 ### Connecting
 

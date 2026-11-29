@@ -19,33 +19,55 @@ import (
 // svc.IsWindowsService decides which mode this is, so the same binary serves
 // both and nothing has to be passed in to tell it apart.
 
-type agentService struct{ run func() }
+type agentService struct {
+	run  func()
+	stop func()
+}
 
 func (s *agentService) Execute(_ []string, r <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	const accepted = svc.AcceptStop | svc.AcceptShutdown
 
 	status <- svc.Status{State: svc.StartPending}
-	go s.run()
+	done := make(chan struct{})
+	go func() {
+		s.run()
+		close(done)
+	}()
 	status <- svc.Status{State: svc.Running, Accepts: accepted}
 
-	for c := range r {
-		switch c.Cmd {
-		case svc.Interrogate:
-			status <- c.CurrentStatus
-		case svc.Stop, svc.Shutdown:
-			status <- svc.Status{State: svc.StopPending}
+	for {
+		select {
+		case <-done:
 			return false, 0
-		default:
-			log.Printf("unexpected service control request %d", c.Cmd)
+		case c, ok := <-r:
+			if !ok {
+				return false, 0
+			}
+			switch c.Cmd {
+			case svc.Interrogate:
+				status <- c.CurrentStatus
+			case svc.Stop, svc.Shutdown:
+				status <- svc.Status{State: svc.StopPending}
+				if s.stop != nil {
+					s.stop()
+					<-done
+				}
+				return false, 0
+			default:
+				log.Printf("unexpected service control request %d", c.Cmd)
+			}
 		}
 	}
-	return false, 0
 }
 
 // runAsServiceIfNeeded reports whether this process was started by the service
 // control manager, and if so runs under it. The agent has no state worth
 // flushing, so a stop is simply an exit.
 func runAsServiceIfNeeded(run func()) bool {
+	return runWindowsService(run, nil)
+}
+
+func runWindowsService(run, stop func()) bool {
 	isService, err := svc.IsWindowsService()
 	if err != nil {
 		log.Printf("could not tell whether this is a service: %v", err)
@@ -55,7 +77,7 @@ func runAsServiceIfNeeded(run func()) bool {
 		return false
 	}
 	log.Print("running as a Windows service")
-	if err := svc.Run("multissh-agent", &agentService{run: run}); err != nil {
+	if err := svc.Run("multissh-agent", &agentService{run: run, stop: stop}); err != nil {
 		log.Fatalf("service: %v", err)
 	}
 	return true
