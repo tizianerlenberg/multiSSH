@@ -523,7 +523,8 @@ sh deploy/authorize.sh multissh users_authorized_keys --yes    # approve every c
 
 It reads each target's current key set, diffs it against the file you give, and
 puts **each addition and removal to you one at a time**. Nothing is written
-unless you approve a change, and it refuses to push an empty set — at two points,
+unless you approve a change, a key whose removal you decline stays even when
+it is not in the file, and it refuses to push an empty set — at two points,
 so approving away every key cannot lock you out. The agent re-reads the file on
 its next connection, so there is no restart and no window where the machine is
 unreachable, which makes this safer than the update sweep. `KEYSFILE` is yours to

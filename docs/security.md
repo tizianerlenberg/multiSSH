@@ -386,7 +386,8 @@ The operational properties:
   and the listing flips to `OUTDATED`
 - the agent's inner handshake is bounded, so a tunnel opened and left silent is
   closed rather than held
-- `authorize.sh` adds and removes login keys and refuses to push an empty set
+- `authorize.sh` adds and removes login keys, keeps a key whose removal was
+  declined, and refuses to push an empty set
 - a signed update registers over loopback and becomes the installed binary.
   A candidate that cannot start leaves the known-good build installed and the
   agent reconnects with it
