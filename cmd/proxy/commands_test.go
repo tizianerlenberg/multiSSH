@@ -120,7 +120,7 @@ func TestConfigPrintsHostBlocks(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Host multissh\n    HostName proxy.example.net\n    Port 2022\n    User me\n",
-		"Host relay relay.aaaaaaaaaaaa\n    HostName relay\n    ProxyJump multissh\n",
+		"Host relay relay.aaaaaaaaaaaa\n    HostName relay.aaaaaaaaaaaa\n    ProxyJump multissh\n",
 		"Host backup.bbbbbbbbbbbb\n    HostName backup.bbbbbbbbbbbb\n    ProxyJump multissh\n",
 		"# not connected, last seen 2d ago\nHost oldrelay.cccccccccccc\n",
 	} {
@@ -200,5 +200,35 @@ func TestConfigDoesNotShadowTheProxyAlias(t *testing.T) {
 	res := runCommand("config", "me", knownAddr, list, nil)
 	if strings.Count(res.stdout, "Host multissh\n") != 1 || !strings.Contains(res.stdout, "Host multissh.aaaaaaaaaaaa\n") {
 		t.Errorf("config:\n%s", res.stdout)
+	}
+}
+
+// A friendly name can later be granted to another machine, so no target block
+// may dial it: every alias, friendly or canonical, connects to the canonical
+// name, which commits to the host key (issue #19).
+func TestConfigDialsTheCanonicalName(t *testing.T) {
+	res := runCommand("config", "me", knownAddr, sampleList, sampleMissing)
+	if res.status != 0 {
+		t.Fatalf("status %d: %s", res.status, res.stderr)
+	}
+	blocks := 0
+	var aliases []string
+	for _, line := range strings.Split(res.stdout, "\n") {
+		if rest, ok := strings.CutPrefix(line, "Host "); ok {
+			aliases = strings.Fields(rest)
+			continue
+		}
+		host, ok := strings.CutPrefix(line, "    HostName ")
+		if !ok || len(aliases) == 0 || aliases[0] == proxyAlias {
+			continue
+		}
+		blocks++
+		canonical := aliases[len(aliases)-1]
+		if !strings.Contains(canonical, ".") || host != canonical {
+			t.Errorf("Host %s dials %q, want its canonical name %q", strings.Join(aliases, " "), host, canonical)
+		}
+	}
+	if blocks != len(sampleList)+len(sampleMissing) {
+		t.Errorf("checked %d target blocks, want %d:\n%s", blocks, len(sampleList)+len(sampleMissing), res.stdout)
 	}
 }

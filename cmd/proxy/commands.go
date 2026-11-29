@@ -258,6 +258,13 @@ func addrNotes(user string, addr proxyAddr) string {
 // sshConfig renders Host blocks: one for the proxy, one per target, so that
 // afterwards `ssh <name>` works. Offline targets are included under their
 // canonical name, since the file outlives this moment.
+//
+// Every target block connects to the canonical name, the friendly alias
+// included. The file outlives this moment, and a friendly name can later be
+// granted to another machine; the canonical name commits to the host key and
+// so always reaches the same one. Were the canonical alias to dial the
+// friendly name, it would follow such a reassignment, and only a pin already
+// in known_hosts would notice.
 func sshConfig(user string, addr proxyAddr, all []entry) string {
 	var b strings.Builder
 	b.WriteString("# multiSSH targets, for ~/.ssh/config\n")
@@ -293,7 +300,7 @@ func sshConfig(user string, addr proxyAddr, all []entry) string {
 			fmt.Fprintf(&b, "# not connected, last seen %s\n", e.lastSeen)
 		}
 		fmt.Fprintf(&b, "Host %s\n", strings.Join(aliases, " "))
-		fmt.Fprintf(&b, "    HostName %s\n", e.connectName())
+		fmt.Fprintf(&b, "    HostName %s\n", e.canonical)
 		fmt.Fprintf(&b, "    ProxyJump %s\n", proxyAlias)
 	}
 	return b.String()

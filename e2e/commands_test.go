@@ -87,8 +87,8 @@ func TestFindAndConfigCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	for alias, want := range map[string][]string{
-		f.friendly:  {"hostname " + f.friendly, "proxyjump multissh"},
-		f.canonical: {"hostname " + f.friendly, "proxyjump multissh"},
+		f.friendly:  {"hostname " + f.canonical, "proxyjump multissh"},
+		f.canonical: {"hostname " + f.canonical, "proxyjump multissh"},
 		"multissh":  {"hostname proxy.example.net", "port 2022", "user me"},
 	} {
 		got, err := exec.Command("ssh", "-G", "-F", path, alias).Output()

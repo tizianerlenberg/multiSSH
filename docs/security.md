@@ -30,7 +30,14 @@ be typing into someone else's shell. Leaving targets on trust-on-first-use
 means such a substitution trips the usual `HOST KEY CHANGED` warning.
 
 A compromised proxy therefore cannot read your sessions and cannot impersonate
-a target to you — a substituted host key trips the `HOST KEY CHANGED` warning.
+a target you have already pinned — a substituted host key trips the
+`HOST KEY CHANGED` warning. That warning protects **pinned** targets only. On
+first contact there is nothing to compare against, and the fingerprint the
+proxy's listing shows comes from the proxy itself: a compromised proxy could
+show the substitute's key there as well. So on first contact take the
+fingerprint from an independent source, such as the machine itself
+(`ssh-keygen -lf` on its host key) or whoever set it up, not from the
+listing.
 
 A compromised proxy can deny access or withhold releases. Linux, macOS and Windows
 agents accept self-updates signed in the `multissh-release` SSHSIG namespace
@@ -81,9 +88,18 @@ sha256(key)              base64  3kii8sLzg3y2UzY4nmFwhzllHFj7lwCUDA5EB83tesk   <
 sha256(domain|label|key) base32  p7tq2yx5krjg                                  <- the name uses this
 ```
 
-To check the key on first connect, compare against the **host key** line in
-`ssh proxy`, which is the same string in the same format ssh prints — or paste
-it into ssh's `(yes/no/[fingerprint])` prompt and let ssh compare for you.
+To check the key on first connect, compare against the fingerprint taken from
+the machine itself, in the same format ssh prints — or paste it into ssh's
+`(yes/no/[fingerprint])` prompt and let ssh compare for you. The **host key**
+line in `ssh proxy` is in that format too and catches a mix-up, but it comes
+from the proxy and so is no check against the proxy itself (see above).
+
+`ssh proxy config` writes every target block, friendly alias included, to
+connect to the **canonical** name. A friendly name is only granted while
+unclaimed and can pass to another machine once it is free again; a config
+file outlives that moment, and an alias that dialled the friendly name would
+follow the reassignment, leaving only a known_hosts pin, and nothing on first
+contact, between you and the other machine.
 
 The label goes into the hash as well as in front of it. Hashing the host key
 alone would leave the label free, so one machine could be presented under any
