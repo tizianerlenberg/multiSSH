@@ -19,6 +19,7 @@ run/
 /users_authorized_keys
 /enrol_passwords.json
 /revoked_keys
+/revoked_keys.lock
 /friendly_labels
 /last_seen
 # nix build

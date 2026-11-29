@@ -176,6 +176,19 @@ func validFingerprint(fp string) error {
 
 // manageRevocations implements -revoke, -unrevoke and -list-revoked.
 func manageRevocations(path, add, remove string, list bool, note, ledgerPath string) error {
+	if !list {
+		// Atomic replacement changes the list's inode. Keep the lock on a
+		// separate file that stays in place across updates.
+		lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err := lockRevocations(lock); err != nil {
+			return fmt.Errorf("lock %s: %w", lock.Name(), err)
+		}
+	}
+
 	m, err := readRevocations(path)
 	if err != nil {
 		return err

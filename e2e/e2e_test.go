@@ -582,6 +582,62 @@ func TestRevokedAgentCannotRegister(t *testing.T) {
 	f.waitForTarget(f.canonical)
 }
 
+func TestConcurrentRevocationCommands(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the proxy binary")
+	}
+
+	dir := t.TempDir()
+	run := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(t.Context(), proxyBin, args...)
+		cmd.Dir = dir
+		return cmd.CombinedOutput()
+	}
+
+	removed := "SHA256:" + strings.Repeat("A", 43)
+	kept := "SHA256:" + strings.Repeat("B", 43)
+	for _, fp := range []string{removed, kept} {
+		if out, err := run("-revoke", fp); err != nil {
+			t.Fatalf("seeding revocations: %v\n%s", err, out)
+		}
+	}
+
+	want := map[string]bool{kept: true}
+	var writers sync.WaitGroup
+	start := make(chan struct{})
+	update := func(flag, fp string) {
+		writers.Go(func() {
+			<-start
+			if out, err := run(flag, fp); err != nil {
+				t.Errorf("%s %s: %v\n%s", flag, fp, err, out)
+			}
+		})
+	}
+	update("-unrevoke", removed)
+	for i := range 16 {
+		fp := fmt.Sprintf("SHA256:%043d", i)
+		want[fp] = true
+		update("-revoke", fp)
+	}
+	close(start)
+	writers.Wait()
+
+	out, err := run("-list-revoked")
+	if err != nil {
+		t.Fatalf("listing revocations: %v\n%s", err, out)
+	}
+	for line := range strings.Lines(string(out)) {
+		fp, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if !want[fp] {
+			t.Errorf("unexpected revocation %s", fp)
+		}
+		delete(want, fp)
+	}
+	for fp := range want {
+		t.Errorf("missing revocation %s", fp)
+	}
+}
+
 // The version floor has to actually refuse, and say why somewhere the operator
 // will find it. Without this the handshake is decoration.
 func TestProxyRefusesAgentsBelowTheProtocolFloor(t *testing.T) {

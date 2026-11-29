@@ -437,7 +437,8 @@ the `multissh` system user under systemd's sandboxing, with
   state directory as before, managed by hand and with `-revoke`.
 - With `revokedKeys` declared, it is the only revocation list:
   `multissh-proxy -revoke` on the machine writes to a file the proxy no
-  longer reads. Revoke in the configuration. A declared list is backed up
+  longer reads. The module takes the revocation file lock when it replaces
+  the declared copy. Revoke in the configuration. A declared list is backed up
   with it, which the [revocation](security.md#revoking-a-machine) file needs.
   When moving an existing proxy to a declared list, copy every entry of
   `multissh-proxy -list-revoked` into it first: entries left behind are no
