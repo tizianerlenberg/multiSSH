@@ -27,18 +27,13 @@ func TestAgentWithAForeignCAIsRefused(t *testing.T) {
 	f := setup(t)
 	f.startProxy()
 
-	// An attacker's own authority, identity and host key. None of these has
-	// ever been near the proxy.
+	// An attacker's own authority and host key. Neither has ever been near
+	// the proxy.
 	_, caPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	foreignCA, err := ssh.NewSignerFromKey(caPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, idPriv, _ := ed25519.GenerateKey(rand.Reader)
-	identity, err := ssh.NewSignerFromKey(idPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,21 +43,22 @@ func TestAgentWithAForeignCAIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The name is derived honestly from a host key the attacker holds, so the
-	// proxy's own VerifyCanonicalName will accept it and the listing will show
-	// a host key fingerprint matching what ssh prints on first connect. That is
-	// what makes this worse than a plain bypass: it survives the eye-check.
+	// The name is derived honestly from a host key the attacker holds, and the
+	// certificate is on that very key, so the proxy's own VerifyCanonicalName
+	// will accept it and the listing will show a host key fingerprint matching
+	// what ssh prints on first connect. That is what makes this worse than a
+	// plain bypass: it survives the eye-check.
 	canonical, err := sshx.CanonicalName("laptop", hostSigner.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	cert, err := sshx.SignCert(foreignCA, identity.PublicKey(), ssh.UserCert,
+	cert, err := sshx.SignCert(foreignCA, hostSigner.PublicKey(), ssh.UserCert,
 		canonical, []string{canonical, "laptop"}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certSigner, err := ssh.NewCertSigner(cert, identity)
+	certSigner, err := ssh.NewCertSigner(cert, hostSigner)
 	if err != nil {
 		t.Fatal(err)
 	}

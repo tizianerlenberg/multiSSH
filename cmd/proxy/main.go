@@ -193,8 +193,9 @@ func realClientHost(r *http.Request, trusted []*net.IPNet) string {
 }
 
 // registration is one connected agent under one of its names. The fingerprint
-// is of the agent's identity key -- the thing the proxy authenticates -- so
-// re-issuing a certificate for a machine is not mistaken for a new machine.
+// is of the agent's host key -- the key it authenticated with, the one its
+// canonical name commits to, and the one ssh shows a user on first connect --
+// so re-issuing a certificate for a machine is not mistaken for a new machine.
 // It is also the handle revocation works on, which is why it is shown to the
 // user rather than kept in the log.
 type registration struct {
@@ -205,11 +206,6 @@ type registration struct {
 	platform string
 	// origin is how the certificate was issued; see origin.go.
 	origin string
-	// hostFP is the fingerprint of the agent's *host* key, as ssh prints it on
-	// first connect. Reported by the agent and checked against the canonical
-	// name before it is stored, so it can be compared with what a client is
-	// being offered.
-	hostFP string
 }
 
 // target is one row of the listing `ssh proxy` prints.
@@ -220,7 +216,6 @@ type target struct {
 	FP        string
 	Build     string
 	Platform  string
-	HostFP    string
 	Origin    string
 }
 
@@ -238,7 +233,7 @@ func newRegistry() *registry { return &registry{m: make(map[string]registration)
 
 // add claims name for conn.
 //
-// A machine reconnecting presents the same identity key, so its stale entry is
+// A machine reconnecting presents the same host key, so its stale entry is
 // replaced: a half-open TCP session leaves a ghost behind and the live
 // connection must win. A *different* key claiming a name that is already taken
 // is refused. Allowing it to evict instead would let two machines kick each
@@ -312,25 +307,10 @@ func (r *registry) listing() []target {
 			FP:        reg.fp,
 			Build:     reg.build,
 			Platform:  reg.platform,
-			HostFP:    reg.hostFP,
 			Origin:    reg.origin,
 		})
 	}
 	return out
-}
-
-// setHostFP records the agent's host key fingerprint against every name that
-// connection holds. It arrives as a separate request after registration, so it
-// cannot be set when the entry is created.
-func (r *registry) setHostFP(conn ssh.Conn, fp string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for name, reg := range r.m {
-		if reg.conn == conn {
-			reg.hostFP = fp
-			r.m[name] = reg
-		}
-	}
 }
 
 // connections returns every distinct live agent connection with its
@@ -359,22 +339,23 @@ func main() {
 		ledgerPath = flag.String("labels", "friendly_labels", "advisory record of which machine owns which friendly name")
 		seenFile   = flag.String("last-seen", "last_seen", "advisory record of when each target was last connected")
 		pwFile     = flag.String("passwords", "enrol_passwords.json", "enrolment passwords, argon2id hashed")
-		revFile    = flag.String("revoked", "revoked_keys", "barred agent identity fingerprints; NOT advisory, back this up")
+		revFile    = flag.String("revoked", "revoked_keys", "barred agent host key fingerprints; NOT advisory, back this up")
 		distDir    = flag.String("dist", "dist", "directory of agent builds named <os>-<arch>")
 		publicURL  = flag.String("public-url", "", "how targets reach this proxy, e.g. https://multissh.example.com; enables the installer")
 		enrolValid = flag.Duration("enrol-validity", 0, "lifetime of issued certificates; 0 never expires")
 		enrolOff   = flag.Bool("disable-enrol", false, "switch /enroll off: machines are added only with -sign; the installer still updates existing ones")
 		sshHost    = flag.String("ssh-host", "", "how users reach the ssh listener, e.g. proxy.example.com -p 2022; shown on the landing page and by `ssh proxy find|config`")
 		staleAfter = flag.Duration("stale-after", 30*24*time.Hour, "flag targets not seen for this long as stale")
-		// The default accepts everything, including agents installed before
-		// the version handshake existed. Refusing old agents strands machines
-		// nobody is going to walk over to, so it stays a decision taken
-		// deliberately here rather than one a proxy upgrade makes for you.
-		maxUsers  = flag.Int("max-user-connections", 64, "connections in flight on the user listener; 0 is unlimited")
-		maxAgents = flag.Int("max-agent-connections", 2048, "connections in flight on the agent listener; 0 is unlimited")
+		maxUsers   = flag.Int("max-user-connections", 64, "connections in flight on the user listener; 0 is unlimited")
+		maxAgents  = flag.Int("max-agent-connections", 2048, "connections in flight on the agent listener; 0 is unlimited")
 		// 0 sizes it from the memory available at start; see enrolSlots.
 		enrolConc = flag.Int("enrol-concurrency", 0, "enrolment password checks run at once, 64 MiB each; 0 fits them to available memory")
-		minProto  = flag.Int("min-agent-protocol", sshx.LegacyProtocol, "refuse agents older than this protocol version")
+		// The default is the oldest protocol this proxy can serve at all:
+		// agents from before v2 sign in with a key it no longer accepts (see
+		// sshx.HostKeyAuthProtocol). Raising it further strands machines
+		// nobody is going to walk over to, so that stays a decision taken
+		// deliberately here rather than one a proxy upgrade makes for you.
+		minProto = flag.Int("min-agent-protocol", sshx.HostKeyAuthProtocol, "refuse agents older than this protocol version; never below the host key authentication floor")
 		// Only these peers' X-Forwarded-For is believed. The default matches
 		// the documented deployment -- a reverse proxy on loopback -- so an
 		// exposed proxy keys rate limits on the real peer and a fronted one on
@@ -382,8 +363,7 @@ func main() {
 		trustedProxies = flag.String("trusted-proxies", "127.0.0.0/8,::1/128", "CIDRs whose X-Forwarded-For is trusted for rate limiting")
 
 		showCA        = flag.Bool("show-ca", false, "print the certificate authority public key and exit")
-		signKey       = flag.String("sign", "", "issue a certificate for this public key file, then exit")
-		signHostKey   = flag.String("sign-host-key", "", "the agent's host public key; the canonical name is derived from it")
+		signKey       = flag.String("sign", "", "issue a certificate for this agent host public key file, then exit; the canonical name is derived from it")
 		signLabel     = flag.String("sign-label", "", "desired friendly name")
 		signValidity  = flag.Duration("sign-validity", 0, "certificate lifetime; 0 never expires")
 		signProxy     = flag.String("sign-proxy-host", "", "issue a host certificate for a standby proxy's host key, then exit")
@@ -391,7 +371,7 @@ func main() {
 		pwValidity    = flag.Duration("password-validity", 0, "lifetime of the new password; 0 never expires")
 		listPasswords = flag.Bool("list-passwords", false, "show enrolment passwords and exit")
 		delPassword   = flag.String("remove-password", "", "delete the enrolment password with this label, then exit")
-		revoke        = flag.String("revoke", "", "bar this agent identity fingerprint (SHA256:...), then exit")
+		revoke        = flag.String("revoke", "", "bar this agent host key fingerprint (SHA256:...), then exit")
 		unrevoke      = flag.String("unrevoke", "", "lift a revocation, then exit")
 		revokeNote    = flag.String("revoke-note", "", "why, recorded beside the fingerprint")
 		listRevoked   = flag.Bool("list-revoked", false, "show revoked fingerprints and exit")
@@ -420,8 +400,9 @@ func main() {
 	// Forgetting a target needs no authority either, and is the counterpart to
 	// uninstalling an agent: the machine is gone, but the proxy still holds its
 	// friendly name and its history. Leaving the name bound is the trap --
-	// reinstalling generates a new identity key, the old binding refuses it,
-	// and the machine returns reachable only under its canonical name.
+	// reinstalling without the old host key generates a new one, the old
+	// binding refuses it, and the machine returns reachable only under its
+	// canonical name.
 	if *forget != "" {
 		book, err := openLedger(*ledgerPath)
 		if err != nil {
@@ -503,7 +484,7 @@ func main() {
 	// Signing mode: issue a certificate and exit. This is what enrollment will
 	// call once the installer exists.
 	if *signKey != "" {
-		if err := issueCert(ca, *signKey, *signHostKey, *signLabel, *ledgerPath, *signValidity); err != nil {
+		if err := issueCert(ca, *signKey, *signLabel, *signValidity); err != nil {
 			log.Fatalf("sign: %v", err)
 		}
 		return
@@ -618,9 +599,9 @@ func main() {
 	userCfg.AddHostKey(agentHostSigner)
 	userCfg.AddHostKey(signer)
 
-	certChecker := &ssh.CertChecker{
-		IsUserAuthority: func(auth ssh.PublicKey) bool { return sshx.SameKey(auth, caPub) },
-	}
+	// A lower -min-agent-protocol cannot let an older agent in: it would be
+	// refused at authentication anyway, only without a reason it can log.
+	floor := max(*minProto, sshx.HostKeyAuthProtocol)
 
 	agentCfg := &ssh.ServerConfig{
 		ServerVersion: sshx.ProxyVersion(),
@@ -633,85 +614,9 @@ func main() {
 		// is not yet knowable here. That refusal is named in the proxy's log
 		// instead, which is where whoever revoked the machine is looking.
 		BannerCallback: func(c ssh.ConnMetadata) string {
-			if v := sshx.ParseAgentVersion(c.ClientVersion()); v < *minProto {
-				return fmt.Sprintf("this proxy needs agent protocol %s or newer; you speak %s. Re-run the installer to update.\n",
-					sshx.DescribeProtocol(*minProto), sshx.DescribeProtocol(v))
-			}
-			return ""
+			return agentBanner(sshx.ParseAgentVersion(c.ClientVersion()), floor)
 		},
-		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			proto := sshx.ParseAgentVersion(c.ClientVersion())
-			if proto < *minProto {
-				return nil, fmt.Errorf("agent protocol %s is below the minimum %s",
-					sshx.DescribeProtocol(proto), sshx.DescribeProtocol(*minProto))
-			}
-			// Only a certificate we signed: the signature is what carries the
-			// name, which is why this proxy needs no list of machines.
-			//
-			// It must be Authenticate, never CheckCert. CheckCert verifies the
-			// signature against cert.SignatureKey -- the authority named
-			// INSIDE the certificate, chosen by whoever presents it -- and
-			// never consults IsUserAuthority or the certificate type. Setting
-			// IsUserAuthority and then calling CheckCert reads as correct and
-			// checks nothing at all: any host able to reach this endpoint
-			// could mint its own authority, derive a real canonical name from
-			// a host key it held, self-sign that name, and register. It would
-			// then pass the first-connect fingerprint check too, because the
-			// name really was derived from the key it serves.
-			cert, ok := key.(*ssh.Certificate)
-			if !ok {
-				return nil, fmt.Errorf("agents must present a certificate")
-			}
-			// Revocation is checked before the certificate, and on the key
-			// inside it rather than on the certificate: re-issuing a
-			// certificate must not undo a revocation, and re-enrolling the
-			// same machine reuses the same identity key.
-			fp := ssh.FingerprintSHA256(cert.Key)
-			if reason, yes := revoked.revoked(fp); yes {
-				log.Printf("REFUSING revoked agent %s from %s (%s)", fp, c.RemoteAddr(), reason)
-				return nil, fmt.Errorf("this identity key is revoked")
-			}
-			// Authenticate performs everything CheckCert does, and first checks
-			// that the signing authority is ours and that this is a user
-			// certificate rather than a host one. Without the type check, the
-			// host certificate a standby proxy carries -- issued with no
-			// principals, so valid for every name -- would itself be a
-			// permanent credential to register as any agent.
-			if _, err := certChecker.Authenticate(c, key); err != nil {
-				return nil, fmt.Errorf("certificate rejected: %w", err)
-			}
-			// Strict, not just "has a dot": the name is logged and written to
-			// the last-seen file, so it must be a well-formed derived name and
-			// nothing that could carry a control character into either.
-			if !sshx.ValidCanonicalName(c.User()) {
-				return nil, fmt.Errorf("agents must connect under their canonical name")
-			}
-			// Principals are [canonical, friendly]; the friendly one is a
-			// request, granted later only if unclaimed.
-			ext := map[string]string{
-				"canonical": c.User(),
-				"fp":        fp,
-				"proto":     strconv.Itoa(proto),
-				"build":     sshx.ParseAgentBuild(c.ClientVersion()),
-				"platform":  sshx.ParseAgentPlatform(c.ClientVersion()),
-				// Read from the certificate the authority signed, so the
-				// agent cannot choose it.
-				"origin": certOrigin(cert),
-			}
-			// Take a friendly name only if it is a valid one. It is written to
-			// the ledger, the last-seen file and the log, so a principal
-			// carrying a newline or control character -- which a certificate
-			// issued outside the normal path could hold -- must never reach
-			// them. A machine with no valid friendly principal stays reachable
-			// canonically.
-			for _, p := range cert.ValidPrincipals {
-				if !sshx.IsCanonicalName(p) && sshx.ValidFriendlyName(p) {
-					ext["friendly"] = p
-					break
-				}
-			}
-			return &ssh.Permissions{Extensions: ext}, nil
-		},
+		PublicKeyCallback: agentAuth(caPub, revoked, floor),
 	}
 	// Agents verify us through the authority, so present the certificate.
 	agentCfg.AddHostKey(agentHostSigner)
@@ -851,30 +756,27 @@ func issueProxyHostCert(ca ssh.Signer, pubPath string) error {
 	return nil
 }
 
-// issueCert enrols one machine. It signs the agent's identity key so the proxy
-// can authenticate it later without remembering anything, and derives the
-// canonical name from the agent's *host* key so that name commits to the key
-// the user's client will verify.
+// issueCert enrols one machine. It signs the agent's host key, as a *user*
+// certificate, so the proxy can authenticate it later without remembering
+// anything, and derives the canonical name from that same key, so the name
+// commits to the key the user's client will verify.
 //
-// The host key is deliberately not signed. Were the proxy to certify target
-// host keys, a compromised proxy could mint one for a machine it controls and
+// It is never signed as a host key. Were the proxy to certify target host
+// keys, a compromised proxy could mint one for a machine it controls and
 // impersonate a target to you, with no warning from your client. Leaving
-// targets on trust-on-first-use keeps the proxy out of that trust chain.
-func issueCert(ca ssh.Signer, idPath, hostPath, label string, ledgerPath string, validity time.Duration) error {
+// targets on trust-on-first-use keeps the proxy out of that trust chain; a
+// user certificate means nothing to a client verifying a server.
+func issueCert(ca ssh.Signer, hostPath, label string, validity time.Duration) error {
 	if label == "" {
 		return fmt.Errorf("-sign-label is required")
 	}
-	if hostPath == "" {
-		return fmt.Errorf("-sign-host-key is required: the canonical name is derived from it")
-	}
 
-	idPub, err := sshx.LoadPublicKey(idPath)
-	if err != nil {
-		return err
-	}
 	hostPub, err := sshx.LoadPublicKey(hostPath)
 	if err != nil {
 		return err
+	}
+	if _, isCert := hostPub.(*ssh.Certificate); isCert {
+		return fmt.Errorf("%s is a certificate; -sign takes the agent's host public key (agent_host_key.pub)", hostPath)
 	}
 
 	canonical, err := sshx.CanonicalName(label, hostPub)
@@ -884,13 +786,13 @@ func issueCert(ca ssh.Signer, idPath, hostPath, label string, ledgerPath string,
 
 	// Both names travel in the certificate; the proxy grants the friendly one
 	// at connect time only if no other machine holds it.
-	cert, err := sshx.SignCert(ca, idPub, ssh.UserCert, canonical,
+	cert, err := sshx.SignCert(ca, hostPub, ssh.UserCert, canonical,
 		[]string{canonical, label}, validity, map[string]string{sshx.ExtSignedOffline: ""})
 	if err != nil {
 		return err
 	}
 
-	out := strings.TrimSuffix(idPath, ".pub") + "-cert.pub"
+	out := strings.TrimSuffix(hostPath, ".pub") + "-cert.pub"
 	if err := sshx.WriteCert(out, cert); err != nil {
 		return err
 	}
@@ -899,9 +801,123 @@ func issueCert(ca ssh.Signer, idPath, hostPath, label string, ledgerPath string,
 	if validity > 0 {
 		expiry = "expires " + time.Unix(int64(cert.ValidBefore), 0).Format(time.RFC3339)
 	}
-	fmt.Printf("wrote %s\n  canonical  %s\n  friendly   %s (granted only if unclaimed)\n  authority  %s\n  %s\n",
-		out, canonical, label, ssh.FingerprintSHA256(ca.PublicKey()), expiry)
+	fmt.Printf("wrote %s\n  canonical  %s\n  friendly   %s (granted only if unclaimed)\n  host key   %s\n  authority  %s\n  %s\n",
+		out, canonical, label, ssh.FingerprintSHA256(hostPub), ssh.FingerprintSHA256(ca.PublicKey()), expiry)
 	return nil
+}
+
+// agentAuth is the agent listener's PublicKeyCallback: it admits a machine
+// holding a certificate from our authority, on the very key its canonical
+// name is derived from, unless that key is revoked. What it returns in the
+// permissions is everything handleAgent knows about the connection.
+func agentAuth(caPub ssh.PublicKey, revoked *revocations, floor int) func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+	certChecker := &ssh.CertChecker{
+		IsUserAuthority: func(auth ssh.PublicKey) bool { return sshx.SameKey(auth, caPub) },
+	}
+	return func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+		proto := sshx.ParseAgentVersion(c.ClientVersion())
+		if proto < floor {
+			return nil, fmt.Errorf("agent protocol %s is below the minimum %s",
+				sshx.DescribeProtocol(proto), sshx.DescribeProtocol(floor))
+		}
+		// Only a certificate we signed: the signature is what carries the
+		// name, which is why this proxy needs no list of machines.
+		//
+		// It must be Authenticate, never CheckCert. CheckCert verifies the
+		// signature against cert.SignatureKey -- the authority named
+		// INSIDE the certificate, chosen by whoever presents it -- and
+		// never consults IsUserAuthority or the certificate type. Setting
+		// IsUserAuthority and then calling CheckCert reads as correct and
+		// checks nothing at all: any host able to reach this endpoint
+		// could mint its own authority, derive a real canonical name from
+		// a host key it held, self-sign that name, and register. It would
+		// then pass the first-connect fingerprint check too, because the
+		// name really was derived from the key it serves.
+		cert, ok := key.(*ssh.Certificate)
+		if !ok {
+			return nil, fmt.Errorf("agents must present a certificate")
+		}
+		// Revocation is checked before the certificate, and on the key
+		// inside it rather than on the certificate: re-issuing a
+		// certificate must not undo a revocation, and re-enrolling the
+		// same machine reuses the same host key.
+		fp := ssh.FingerprintSHA256(cert.Key)
+		if reason, yes := revoked.revoked(fp); yes {
+			log.Printf("REFUSING revoked agent %s from %s (%s)", fp, c.RemoteAddr(), reason)
+			return nil, fmt.Errorf("this host key is revoked")
+		}
+		// Authenticate performs everything CheckCert does, and first checks
+		// that the signing authority is ours and that this is a user
+		// certificate rather than a host one. Without the type check, the
+		// host certificate a standby proxy carries -- issued with no
+		// principals, so valid for every name -- would itself be a
+		// permanent credential to register as any agent.
+		if _, err := certChecker.Authenticate(c, key); err != nil {
+			return nil, fmt.Errorf("certificate rejected: %w", err)
+		}
+		// Strict, not just "has a dot": the name is logged and written to
+		// the last-seen file, so it must be a well-formed derived name and
+		// nothing that could carry a control character into either.
+		if !sshx.ValidCanonicalName(c.User()) {
+			return nil, fmt.Errorf("agents must connect under their canonical name")
+		}
+		// Proof of possession of the host key. The SSH layer admits this
+		// connection only once the agent has signed with cert.Key, and the
+		// canonical name must be the one derived from that very key. So a machine is registered only under the
+		// name of a key it holds, and the fingerprint the listing shows is
+		// the one ssh will be offered -- taken from the authentication
+		// itself, not from anything the agent reports. A certificate the
+		// authority issued on some other key, for a name derived from this
+		// one, is refused here.
+		if !sshx.VerifyCanonicalName(c.User(), cert.Key) {
+			log.Printf("REFUSING agent %s from %s: its name %q is not derived from the key it signed in with",
+				fp, c.RemoteAddr(), c.User())
+			return nil, fmt.Errorf("the canonical name does not match the key the certificate is on")
+		}
+		// Principals are [canonical, friendly]; the friendly one is a
+		// request, granted later only if unclaimed.
+		ext := map[string]string{
+			"canonical": c.User(),
+			"fp":        fp,
+			"proto":     strconv.Itoa(proto),
+			"build":     sshx.ParseAgentBuild(c.ClientVersion()),
+			"platform":  sshx.ParseAgentPlatform(c.ClientVersion()),
+			// Read from the certificate the authority signed, so the
+			// agent cannot choose it.
+			"origin": certOrigin(cert),
+		}
+		// Take a friendly name only if it is a valid one. It is written to
+		// the ledger, the last-seen file and the log, so a principal
+		// carrying a newline or control character -- which a certificate
+		// issued outside the normal path could hold -- must never reach
+		// them. A machine with no valid friendly principal stays reachable
+		// canonically.
+		for _, p := range cert.ValidPrincipals {
+			if !sshx.IsCanonicalName(p) && sshx.ValidFriendlyName(p) {
+				ext["friendly"] = p
+				break
+			}
+		}
+		return &ssh.Permissions{Extensions: ext}, nil
+	}
+}
+
+// agentBanner is what an agent refused for its protocol version reads in its
+// own log. One from before v2 is told specifically what changed, because the
+// fix is a re-enrolment rather than the update an older floor would call for.
+func agentBanner(v, floor int) string {
+	switch {
+	case v >= floor:
+		return ""
+	case v < sshx.HostKeyAuthProtocol:
+		return fmt.Sprintf("this proxy authenticates agents by their host key (protocol %s); you speak %s "+
+			"and sign in with a separate identity key, which it no longer accepts. Re-run the installer "+
+			"with --reenroll (-Reenroll on Windows): it keeps agent_host_key, so this machine keeps its name.\n",
+			sshx.DescribeProtocol(sshx.HostKeyAuthProtocol), sshx.DescribeProtocol(v))
+	default:
+		return fmt.Sprintf("this proxy needs agent protocol %s or newer; you speak %s. Re-run the installer to update.\n",
+			sshx.DescribeProtocol(floor), sshx.DescribeProtocol(v))
+	}
 }
 
 type connHandler func(*ssh.ServerConn, <-chan ssh.NewChannel, <-chan *ssh.Request)
@@ -1139,26 +1155,9 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 	}
 
 	// Answer keepalives after registration so an agent can confirm that it
-	// reached the registry. Accept host key reports and refuse everything else.
+	// reached the registry. Refuse everything else -- tcpip-forward included.
 	go func() {
 		for r := range reqs {
-			if r.Type == sshx.HostKeyRequestType {
-				// Believed only if it matches the name the agent is registered
-				// under. The name is derived from this very key, so a report
-				// that does not reproduce it is either a broken agent or one
-				// claiming to be a machine it is not.
-				if key := sshx.ParseHostKeyReport(r.Payload); key == nil {
-					log.Printf("agent %q sent an unreadable host key report", canonical)
-				} else if !sshx.VerifyCanonicalName(canonical, key) {
-					log.Printf("REFUSING host key from agent %q: it does not match that name", canonical)
-				} else {
-					reg.setHostFP(conn, ssh.FingerprintSHA256(key))
-				}
-				if r.WantReply {
-					r.Reply(true, nil)
-				}
-				continue
-			}
 			if r.WantReply {
 				r.Reply(r.Type == "keepalive@openssh.com", nil)
 			}
@@ -1168,7 +1167,7 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 	// The fingerprint is logged on the way in, not only when something goes
 	// wrong: it is the handle -revoke takes, so it has to be obtainable from a
 	// machine that is behaving normally.
-	log.Printf("agent registered from %s as %s, protocol %s, build %s, identity %s, %s",
+	log.Printf("agent registered from %s as %s, protocol %s, build %s, host key %s, %s",
 		conn.RemoteAddr(), strings.Join(names, " and "), sshx.DescribeProtocol(proto),
 		describeBuild(build), fp, originNote(origin))
 

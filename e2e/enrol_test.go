@@ -24,10 +24,9 @@ func (f *fixture) enrolOverHTTP(password string) {
 		return string(b)
 	}
 	body, _ := json.Marshal(map[string]string{
-		"password":     password,
-		"name":         f.friendly,
-		"identity_key": read("agent_identity.pub"),
-		"host_key":     read("agent_host_key.pub"),
+		"password": password,
+		"name":     f.friendly,
+		"host_key": read("agent_host_key.pub"),
 	})
 	resp, err := http.Post("http://"+f.wsAddr+"/enroll", "application/json", bytes.NewReader(body))
 	if err != nil {
@@ -48,7 +47,7 @@ func (f *fixture) enrolOverHTTP(password string) {
 	if out.Canonical != f.canonical {
 		f.t.Fatalf("enrolled as %q, want %q", out.Canonical, f.canonical)
 	}
-	if err := os.WriteFile(filepath.Join(f.dir, "agent_identity-cert.pub"), []byte(out.Certificate), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(f.dir, "agent_host_key-cert.pub"), []byte(out.Certificate), 0o644); err != nil {
 		f.t.Fatal(err)
 	}
 }

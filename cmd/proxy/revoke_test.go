@@ -234,8 +234,8 @@ func TestStaleSince(t *testing.T) {
 }
 
 // Uninstalling an agent leaves the proxy holding its friendly name and its
-// history. The name is the part that matters: reinstalling generates a new
-// identity key, the old binding refuses it, and the machine returns reachable
+// history. The name is the part that matters: reinstalling without the old
+// host key generates a new one, the old binding refuses it, and the machine returns reachable
 // under its canonical name only -- correct by the rules, and baffling if you
 // do not know them.
 func TestForgetReleasesBothTheNameAndTheHistory(t *testing.T) {

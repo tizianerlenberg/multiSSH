@@ -20,7 +20,7 @@ import (
 type ledger struct {
 	mu   sync.Mutex
 	path string
-	m    map[string]string // friendly name -> agent identity fingerprint
+	m    map[string]string // friendly name -> agent host key fingerprint
 }
 
 func openLedger(path string) (*ledger, error) {
@@ -84,7 +84,7 @@ func (l *ledger) appendLine(name, fp string) error {
 // claim it again.
 //
 // Without this, reinstalling is a trap: the new install generates a new
-// identity key, the ledger still binds the name to the old one, and the
+// host key, the ledger still binds the name to the old one, and the
 // machine comes back reachable under its canonical name only -- correct by the
 // rules, and baffling if you do not know the rules.
 func (l *ledger) forget(name string) bool {
@@ -101,7 +101,7 @@ func (l *ledger) forget(name string) bool {
 // appends, so this is the one place the whole file is rendered.
 func (l *ledger) rewrite() error {
 	var b strings.Builder
-	b.WriteString("# friendly name -> agent identity fingerprint.\n")
+	b.WriteString("# friendly name -> agent host key fingerprint.\n")
 	b.WriteString("# Advisory: losing this costs a convenient name, never access.\n")
 	names := make([]string, 0, len(l.m))
 	for n := range l.m {

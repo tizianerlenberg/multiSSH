@@ -46,3 +46,42 @@ the supervisor also runs the updated build.
 The proxy answers the existing SSH keepalive after inserting the agent into
 its registry. The agent uses the reply to confirm registration. Releases ride
 separate HTTP endpoints, with no change to the SSH wire format.
+
+---
+
+## One key per machine
+
+An agent has one key, its host key. Its embedded server presents it to users,
+and it signs the agent in to the proxy, with a user certificate the proxy
+issued on it. There used to be a second, separate identity key for that, and
+the question whether one key is really enough has come up more than once.
+
+It is, for three reasons:
+
+- **The proxy stays out of the end-to-end trust chain.** What it issues on the
+  host key is a *user* certificate: a credential for signing in to the proxy,
+  which no ssh client verifying a server will accept. Users' `known_hosts`
+  trusts the authority only for the proxy itself
+  (`@cert-authority multissh.example.com …`); targets are still pinned on first
+  use, and the canonical name still commits to the host key. A hostile proxy
+  can mint as many user certificates as it likes, and none of them makes a
+  target's host key say anything to your client.
+- **A signature cannot be carried from one use to the other.** As a server the
+  key signs the exchange hash `H`; signing in, it signs
+  `string session_id || byte 50 || …`, the userauth request. The two formats
+  cannot be confused, so a hostile proxy cannot turn a signature it collected
+  in one role into one it could use in the other.
+- **The two keys were never independent anyway.** Both private halves lived on
+  the same disk, readable by the same process. "Rotate the proxy credential,
+  keep the host key" bought very little, since whoever had one had the other.
+
+What one key buys is **proof of possession of the host key**. The proxy now
+requires the canonical name to be derived from the very key the agent signed
+in with (`VerifyCanonicalName(c.User(), cert.Key)`), so a machine is listed
+only under the name of a key it holds, and the fingerprint the listing shows is
+read from the authentication rather than reported by the agent afterwards. The
+separate host key report that used to fill it in is gone.
+
+The consequence to accept: revoking a machine bars its host key, so a machine
+that comes back needs a new one — a new canonical name and a new `known_hosts`
+entry. For a machine you stopped trusting, that is the right outcome.

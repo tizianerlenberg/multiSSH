@@ -20,7 +20,8 @@ import (
 // out, in exactly the emergency this tool exists for. That trade is only
 // honest if there is some other way to cut a machine off, and this is it.
 //
-// The handle is the SHA256 fingerprint of the agent's *identity key*, not the
+// The handle is the SHA256 fingerprint of the agent's *host key* -- the key it
+// signs in with, and the one ssh shows on first connect -- not the
 // certificate serial. The proxy already computes it at authentication time and
 // it survives re-issuing the certificate, whereas revoking by serial would
 // need a name-to-serial map -- exactly the growing state the certificate
@@ -37,7 +38,7 @@ import (
 // already established as well as on the next attempt.
 const revocationSweep = 30 * time.Second
 
-// revocations is the set of barred identity fingerprints, reloaded from disk so
+// revocations is the set of barred host key fingerprints, reloaded from disk so
 // revoking does not require restarting the proxy and dropping every session.
 type revocations struct {
 	mu    sync.RWMutex
@@ -233,8 +234,8 @@ func manageRevocations(path, add, remove string, list bool, note, ledgerPath str
 		fmt.Printf("revoked %s (%s)\n", add, note)
 		fmt.Printf("a running proxy picks this up and drops the machine within %s\n", revocationSweep)
 		fmt.Printf("note: this bars the key, not the machine. Someone holding a valid enrolment\n")
-		fmt.Printf("password could enrol it afresh under a new key, so remove that too if the\n")
-		fmt.Printf("machine is out of your hands: -remove-password\n")
+		fmt.Printf("password could enrol it afresh under a new host key, and so a new canonical\n")
+		fmt.Printf("name, so remove that too if the machine is out of your hands: -remove-password\n")
 		return nil
 	}
 }
@@ -255,7 +256,7 @@ func knownFingerprints(ledgerPath string) (map[string]bool, error) {
 
 func writeRevocations(path string, m map[string]string) error {
 	var b strings.Builder
-	b.WriteString("# multiSSH revoked agent identity keys, one SHA256 fingerprint per line.\n")
+	b.WriteString("# multiSSH revoked agent host keys, one SHA256 fingerprint per line.\n")
 	b.WriteString("#\n")
 	b.WriteString("# NOT advisory, unlike friendly_labels and last_seen: losing this file\n")
 	b.WriteString("# un-revokes every entry below. Back it up alongside proxy_ca_key.\n")

@@ -465,7 +465,7 @@ if ($Uninstall) {
     if (-not $m) { Die "nothing installed here (no $Manifest)" }
     Write-Host "will remove:"
     Write-Host "  $($m.binary)"
-    Write-Host "  $($m.state)  (identity key, host key, certificate)"
+    Write-Host "  $($m.state)  (host key, certificate)"
     Write-Host "  scheduled task '$TaskName'"
     if (-not $Yes) {
         $c = Read-Host 'remove, including the keys? [y/N]'
@@ -556,7 +556,16 @@ if ($existing -and -not $Reenroll) {
     if ($NoTcpForwarding) { Die 'set -allow-tcp-forwarding=false in the existing agent startup arguments' }
     if (-not $Update) {
         Write-Host "already installed here ($($existing.canonical)); updating instead."
-        Write-Host "pass -Reenroll to discard that identity and enrol afresh."
+        Write-Host "pass -Reenroll to enrol afresh; the host key, and so the name, is kept."
+    }
+    # Agents before protocol v2 signed in with a separate identity key. The
+    # binary from here on has no such key and no flag for it, and no proxy
+    # from here on accepts one, so restarting it with the arguments recorded
+    # at install time would leave a machine that never connects again.
+    # Refuse, and name the way through: a fresh enrolment, which keeps
+    # agent_host_key.
+    if ($existing.args -like '*-identity-cert*') {
+        Die 'this machine was enrolled before agents signed in with their host key; an update cannot carry it over. Re-run the installer with -Reenroll: it keeps agent_host_key, so the name and users'' known_hosts entries stay valid.'
     }
     if ($existing.ca -ne $CaKey) { Die 'this proxy has a different authority than the one enrolled with; refusing' }
     if ($existing.version -eq $Version) { Write-Host "already current ($Version)"; exit 0 }
@@ -679,25 +688,31 @@ if ($Scope -eq 'system') {
 
 Download-Binary
 
-# The agent generates its own keys, so no ssh-keygen is needed -- a stock
-# Windows install may not have one. Private halves never leave the machine.
-$idPath   = Join-Path $StateDir 'agent_identity'
+# The agent generates its own key, so no ssh-keygen is needed -- a stock
+# Windows install may not have one. The private half never leaves the machine.
+# One key: the embedded server presents it to users, and it signs the agent in
+# to the proxy with the certificate issued on it. An existing one is kept,
+# which is what lets a re-enrolment keep the machine's canonical name.
 $hostPath = Join-Path $StateDir 'agent_host_key'
-$r = Invoke-Agent ('-show-keys -identity "{0}" -host-key "{1}"' -f $idPath, $hostPath)
-if ($r.Code -ne 0) { Die "the agent could not generate its keys: $($r.Err)" }
+$certPath = Join-Path $StateDir 'agent_host_key-cert.pub'
+$r = Invoke-Agent ('-show-keys -host-key "{0}"' -f $hostPath)
+if ($r.Code -ne 0) { Die "the agent could not generate its key: $($r.Err)" }
 $keys = $r.Out
 
-$identityKey = ($keys | Where-Object { $_ -like 'identity *' } | Select-Object -First 1) -replace '^identity ', ''
-$hostKey     = ($keys | Where-Object { $_ -like 'host *' }     | Select-Object -First 1) -replace '^host ', ''
-if (-not $identityKey -or -not $hostKey) {
+$hostKey = ($keys | Where-Object { $_ -like 'host *' } | Select-Object -First 1) -replace '^host ', ''
+if (-not $hostKey) {
     Die "unexpected output from -show-keys; got: $keys"
+}
+# The separate identity key of agents before protocol v2 is no longer used by
+# anything. A private key nobody needs is only a liability, so it goes.
+foreach ($old in 'agent_identity', 'agent_identity.pub', 'agent_identity-cert.pub') {
+    Remove-Item -Force (Join-Path $StateDir $old) -ErrorAction SilentlyContinue
 }
 
 Write-Host 'enrolling...'
 $body = @{
     password     = $Password
     name         = $Name
-    identity_key = $identityKey
     host_key     = $hostKey
     version      = $Version
     platform     = 'windows-amd64'
@@ -710,7 +725,7 @@ try {
     Die "enrolment refused (wrong or expired password?): $($_.Exception.Message)"
 }
 
-Write-KeyFile (Join-Path $StateDir 'agent_identity-cert.pub') $resp.certificate
+Write-KeyFile $certPath                                       $resp.certificate
 Write-KeyFile (Join-Path $StateDir 'proxy_ca.pub')            $resp.ca
 Write-KeyFile (Join-Path $StateDir 'agent_authorized_keys')   $resp.authorized_keys
 
@@ -720,8 +735,8 @@ Write-KeyFile (Join-Path $StateDir 'agent_authorized_keys')   $resp.authorized_k
 # to a file, and -log is not optional here.
 $logPath = Join-Path $StateDir 'agent.log'
 
-$argline = "-proxy $Proxies -log `"$logPath`" -identity `"$idPath`" -host-key `"$hostPath`" " +
-           "-identity-cert `"$(Join-Path $StateDir 'agent_identity-cert.pub')`" " +
+$argline = "-proxy $Proxies -log `"$logPath`" -host-key `"$hostPath`" " +
+           "-cert `"$certPath`" " +
            "-ca `"$(Join-Path $StateDir 'proxy_ca.pub')`" " +
            "-authorized-keys `"$(Join-Path $StateDir 'agent_authorized_keys')`""
 if ($NoTcpForwarding) {

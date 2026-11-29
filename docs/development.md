@@ -15,9 +15,17 @@ that surfaces as an inexplicable failure months later.
   anything else. `-min-agent-protocol` refuses agents below a floor, and the
   proxy sends a **banner** saying so, which the agent prints to its own log —
   rather than leaving an unattributed authentication failure.
-- The floor defaults to accepting everything, including agents installed before
-  any of this existed. Refusing an old agent strands a machine, so that stays a
-  decision taken deliberately rather than one a proxy upgrade makes for you.
+- The floor defaults to the oldest protocol the proxy can serve at all.
+  Refusing an old agent strands a machine, so raising it stays a decision taken
+  deliberately rather than one a proxy upgrade makes for you.
+- **Version 2 is the one exception, and a hard floor.** From it the agent signs
+  in with its host key and a certificate on that key, instead of a separate
+  identity key, and the proxy requires the canonical name to be derived from
+  the key it signed in with. An older agent cannot meet that, so the proxy
+  refuses anything below v2 whatever `-min-agent-protocol` says, with a banner
+  telling the agent to re-enrol, rather than letting it fail authentication
+  without a word. The migration is in
+  [operations](operations.md#migrating-to-host-key-authentication-protocol-v2).
 - The tunnel channel carries a versioned payload with a reserved `Extra` field.
   New fields go *inside* it, because `ssh.Unmarshal` rejects a payload that does
   not match its struct exactly — so adding a field directly would break every

@@ -72,13 +72,10 @@ func renderListing(list []target, missing []sighting, current map[string]bool, k
 				row = strings.TrimRight(row, " ") + "  " + tag
 			}
 			w("%s\r\n", row)
-			// Two different keys, so both are named. Leaving them unlabelled
-			// invited exactly the reading that they were the same thing, or
-			// that one was checkable against the other.
-			if t.HostFP != "" {
-				w("       host key  %s\r\n", t.HostFP)
-			}
-			w("       identity  %s\r\n", t.FP)
+			// The key the agent signed in with, which its canonical name is
+			// derived from and which ssh offers on first connect: what to
+			// paste into the prompt, and the handle -revoke takes.
+			w("       host key  %s\r\n", t.FP)
 		}
 	}
 
@@ -128,7 +125,7 @@ func renderListing(list []target, missing []sighting, current map[string]bool, k
 		w("\r\n   The username is ignored. On first connect ssh shows the target's\r\n")
 		w("   host key fingerprint and offers a (yes/no/[fingerprint]) prompt --\r\n")
 		w("   paste the host key above into it and ssh checks it for you.\r\n")
-		w("\r\n   'identity' is a different key: the handle for -revoke.\r\n")
+		w("\r\n   The same fingerprint is the handle for -revoke.\r\n")
 	}
 	w("\r\n")
 	return b.String()

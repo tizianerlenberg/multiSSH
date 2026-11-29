@@ -130,7 +130,7 @@ flowchart TB
 |---|---|---|---|
 | ① | you → proxy | your SSH session; the proxy sees a `direct-tcpip` naming the target | every connection |
 | ② | agent → proxy | registration, then tunnels. WebSocket, so it looks like HTTPS | always, re-dialled after a drop |
-| ③ | agent → proxy | enrolment: the target gets an identity certificate signed by the CA | once, at install |
+| ③ | agent → proxy | enrolment: the CA certifies the target's host key, as a user certificate for signing in to the proxy | once, at install |
 | ④ | proxy → agent | a new channel *inside* ②, spliced onto ① | per connection |
 | ⑤ | you → proxy host | the proxy binary and the agent builds it serves | when you deploy |
 | ⑥ | you → agent | an operator-pushed agent binary, end-to-end through ① and ④ | during a manual rollout |
@@ -224,10 +224,12 @@ of throughput and a 70-second idle session all work through it.
 dialled, so a target can reach the proxy by IP when DNS is broken — a plausible
 state of affairs for a last-resort tool.
 
-On first run it generates an identity key and a host key. It then needs the
-certificate issued by the proxy, the proxy's CA public key, and an
+On first run it generates a host key, the one key it has: its embedded server
+presents it to you, and it signs the agent in to the proxy. It then needs the
+certificate the proxy issued on that key, the proxy's CA public key, and an
 `agent_authorized_keys` holding the key you will log in with. It refuses to
-start if its certificate does not match its own host key.
+start if its certificate is not on its own host key, or names a machine the
+host key does not match.
 
 Linux and macOS agents check for signed releases after registration and about
 every six hours. The default channel is `stable`. Set `-update-channel=beta`
@@ -247,15 +249,13 @@ $ ssh proxy
 
    -- signed offline (1)
 
-   homeserver  homeserver.4kfq2wtnbxue  linux  v1 current
+   homeserver  homeserver.4kfq2wtnbxue  linux  v2 current
        host key  SHA256:/XmRlLQzuatMnjzd87t4qacwiU+MNBNBwdkce60vTz4
-       identity  SHA256:RJFA4HSiW9NQTFaJxSkTq1Zeu2dDIKpQIJjmO8yxe3Q
 
    -- enrolled with a password (1)
 
-   laptop      laptop.2pw3653v75s3      linux  v1 OUTDATED  password "laptops"
+   laptop      laptop.2pw3653v75s3      linux  v2 OUTDATED  password "laptops"
        host key  SHA256:S24BJx1KW8bOzfIfTjNSByiP22NMpgLiJ3R/XpGwbtA
-       identity  SHA256:A/i8701DJUjVoBfI04Ae16VrJBpXDLA7p/yWs8EUu3Y
 
  NOT CONNECTED (1)
 
@@ -273,16 +273,15 @@ $ ssh -J proxy you@homeserver
 you@target:~$
 ```
 
-Each target shows **two different keys**, which is worth being clear about
-because they are easy to confuse and only one of them is for verifying:
+Each target shows its **host key**: the target's SSH host key, the one your
+client checks. This is the string ssh prints on first connect, in exactly this
+format. Compare them, or paste it into ssh's `(yes/no/[fingerprint])` prompt and
+let ssh do it. It is also the key the agent signed in to the proxy with — the
+proxy read it from that authentication and checked that the canonical name is
+derived from it — and the handle [`-revoke`](docs/security.md#revoking-a-machine)
+takes. One key per machine; [why one is enough](docs/design-notes.md#one-key-per-machine).
 
-- **host key** — the target's SSH host key, the one your client checks. This is
-  the string ssh prints on first connect, in exactly this format. Compare them,
-  or paste it into ssh's `(yes/no/[fingerprint])` prompt and let ssh do it.
-- **identity** — a different key, used to authenticate the agent *to the proxy*.
-  It is the handle [`-revoke`](docs/security.md#revoking-a-machine) takes, and nothing else.
-
-`v1` is the agent's protocol version, and `current`/`OUTDATED` says whether the
+`v2` is the agent's protocol version, and `current`/`OUTDATED` says whether the
 machine runs a binary this proxy still serves — see
 [updating agents](docs/operations.md#updating-agents).
 

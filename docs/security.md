@@ -10,14 +10,16 @@ open. See the [README](../README.md) for the overview.
 ### Trust model
 
 The proxy is a **certificate authority**, but deliberately only for its own
-business. It signs agent identities so it can authenticate them without
-remembering anything, and it signs its own host key so agents can accept a
-rebuilt proxy. It does **not** certify target host keys.
+business. It issues each agent a *user* certificate on the agent's host key,
+so it can authenticate the agent without remembering anything, and it signs its
+own host key so agents can accept a rebuilt proxy. It does **not** certify
+target host keys as host keys: a user certificate is a credential for signing
+in to the proxy, and means nothing to a client verifying a server.
 
 | Hop | Server identity | Who is allowed |
 |---|---|---|
 | you → proxy | host certificate signed by the CA (bare key also offered) | `users_authorized_keys` |
-| agent → proxy | host certificate, agent pins the **CA** | identity certificate carrying the names |
+| agent → proxy | host certificate, agent pins the **CA** | user certificate on the agent's host key, carrying the names; the canonical name must be derived from that key |
 | **you → target (E2E)** | **trust-on-first-use, proxy not involved** | agent's `agent_authorized_keys` |
 
 **The proxy is not in the trust chain for your connections to targets**, and
@@ -136,8 +138,8 @@ put any older password enrolment — including one made with a password that has
 since leaked — exactly where this is meant to stop it hiding. That is also why
 `-sign` now marks its certificates positively rather than relying on the
 absence of a password marker. To move an older machine you trust, re-sign its
-identity key with `-sign` and replace `agent_identity-cert.pub` on it; the
-identity key, and so revocation, are unchanged.
+host key with `-sign` and replace `agent_host_key-cert.pub` on it; the host
+key, and so its name and revocation, are unchanged.
 
 `-disable-enrol` switches `/enroll` off entirely, for a proxy whose machines
 are all signed offline; see [Switching enrolment off](operations.md#switching-enrolment-off).
@@ -169,9 +171,10 @@ What each file costs you if it is lost:
 | `enrol_passwords.json` | the ability to enrol new machines until you make another |
 
 ```bash
-# enrol a machine: the proxy signs its identity and derives its canonical
-# name from its host key, storing nothing
-./proxy -sign agent_identity.pub -sign-host-key agent_host_key.pub -sign-label laptop
+# enrol a machine: the proxy certifies its host key (writing
+# agent_host_key-cert.pub beside it) and derives its canonical name from that
+# same key, storing nothing
+./proxy -sign agent_host_key.pub -sign-label laptop
 ./proxy -show-ca > proxy_ca.pub
 
 # your known_hosts needs the authority only for the proxy itself; targets are
@@ -194,8 +197,8 @@ multissh-proxy -forget winbox.bbbb        # canonical or friendly name
 systemctl reload multissh-proxy
 ```
 
-The name is the part that matters. **Reinstalling a machine generates a new
-identity key**, the ledger still binds the name to the old one, and the machine
+The name is the part that matters. **Reinstalling a machine from scratch
+generates a new host key**, and so a new canonical name; the ledger still binds the name to the old one, and the machine
 comes back reachable under its canonical name only — correct by the rules, and
 baffling if you do not know the rules. Forget it first and the name is free
 again.
@@ -215,8 +218,9 @@ machine's access, and the trade above is only honest if it works.
 ./proxy -unrevoke SHA256:2LnQxYd8…
 ```
 
-The handle is the SHA256 fingerprint of the agent's **identity key**, shown by
-`ssh proxy` and logged on every registration. Not the certificate serial:
+The handle is the SHA256 fingerprint of the agent's **host key** — the key it
+signs in with, the one ssh prints on first connect — shown by `ssh proxy` and
+logged on every registration. Not the certificate serial:
 fingerprints survive re-issuing a certificate, whereas serials would need a
 name-to-serial map — exactly the growing state the certificate design removed.
 
@@ -231,7 +235,9 @@ silently un-revokes every entry. Back it up with `proxy_ca_key`. The file says
 so in its own header.
 
 ⚠️ Revocation bars a **key**, not a machine. Anyone still holding a valid
-enrolment password can enrol the same machine afresh under a new key. If the
+enrolment password can enrol the same machine afresh under a new host key —
+which means a new canonical name and a new `known_hosts` entry, the right
+outcome for a machine you no longer trust, but still a way back in. If the
 hardware is genuinely out of your hands, `-remove-password` too, or switch
 enrolment off with `-disable-enrol`.
 
@@ -284,6 +290,11 @@ first of them:
 - an agent presenting a certificate from **any other authority** is refused —
   the proxy verifies the signing CA, not just that the certificate is
   self-consistent (this was a real bypass; the test fails against the old code)
+- an agent signs in with its **host key**: a genuine certificate on any other
+  key, or one naming a machine whose canonical name is not derived from the key
+  it is on, is refused, so the fingerprint in the listing is the key the agent
+  proved it holds; `-sign` and `/enroll` certify the host key itself, as a user
+  certificate, never as a host one
 - a proxy **host** certificate cannot be used as an **agent** credential
 - rate limits are charged to the real client: `X-Forwarded-For` is trusted only
   from a `-trusted-proxies` peer, and its rightmost, unforgeable entry is used
@@ -294,9 +305,13 @@ first of them:
   installer
 - the revocation list, passwords and host key are written atomically; a
   malformed revocation line fails closed
-- a revoked agent cannot register, and un-revoking lets it back in
+- a revoked agent cannot register, and un-revoking lets it back in; a revoked
+  host key cannot enrol either
 - failed ssh handshakes are counted per source and refused past a threshold
-- an agent below the configured protocol floor is refused, and told why
+- an agent below the configured protocol floor is refused, and told why; one
+  from before host key authentication (protocol v2) is refused whatever the
+  floor, and told to re-enrol, and a new agent started with the old
+  `-identity` flags stops with the same advice
 - release verification accepts OpenSSH signatures, including both security-key
   formats, and rejects altered manifests or signatures, other namespaces,
   unknown keys, ineligible versions or platforms, and binary hash mismatches

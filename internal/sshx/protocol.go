@@ -41,10 +41,24 @@ var (
 //
 // Version 1 is the first that carries any of this. An agent installed before
 // it sends x/crypto's default identification and an empty tunnel payload; both
-// read back as version 0, which the proxy still serves.
+// read back as version 0.
+//
+// Version 2 changed authentication: the agent signs in to the proxy with its
+// host key and a certificate on that key, instead of with a separate identity
+// key. An older agent has no certificate on its host key and cannot be served
+// at all, so the proxy refuses it by version, before authentication, and says
+// why in the banner. See HostKeyAuthProtocol.
 
 // ProtocolVersion is the revision this build speaks.
-const ProtocolVersion = 1
+const ProtocolVersion = 2
+
+// HostKeyAuthProtocol is the first agent protocol that authenticates with its
+// host key. The proxy refuses anything older whatever -min-agent-protocol
+// says: such an agent presents a certificate on a different key, which the
+// proxy rejects anyway, and a refusal by version is the one that can be
+// explained to the agent's own log instead of reading as a bare
+// authentication failure.
+const HostKeyAuthProtocol = 2
 
 // LegacyProtocol is what a peer predating the handshake reads back as.
 const LegacyProtocol = 0
@@ -202,43 +216,4 @@ func DescribeProtocol(v int) string {
 		return "pre-1"
 	}
 	return fmt.Sprintf("v%d", v)
-}
-
-// HostKeyRequestType is a global request the agent sends immediately after
-// registering, telling the proxy which host key its embedded SSH server will
-// present.
-//
-// The proxy cannot work this out for itself: the canonical name commits to the
-// host key through a one-way hash, and a hash cannot be run backwards. Without
-// being told, the proxy has nothing to show a user who wants to confirm, on
-// first connect, that the key being offered is the right one -- and the name's
-// own hash is no help there, being a different function in a different alphabet
-// from the fingerprint ssh prints.
-//
-// An agent predating this sends nothing, and the listing simply has no host key
-// to show for it.
-const HostKeyRequestType = "hostkey@multissh"
-
-// HostKeyReport carries the agent's host public key in SSH wire format.
-type HostKeyReport struct {
-	Key   []byte
-	Extra []byte
-}
-
-// MarshalHostKeyReport builds the payload for a host key.
-func MarshalHostKeyReport(key ssh.PublicKey) []byte {
-	return ssh.Marshal(HostKeyReport{Key: key.Marshal()})
-}
-
-// ParseHostKeyReport reads one back, returning nil for anything unreadable.
-func ParseHostKeyReport(payload []byte) ssh.PublicKey {
-	var r HostKeyReport
-	if len(payload) == 0 || ssh.Unmarshal(payload, &r) != nil {
-		return nil
-	}
-	key, err := ssh.ParsePublicKey(r.Key)
-	if err != nil {
-		return nil
-	}
-	return key
 }

@@ -68,18 +68,23 @@ var releaseVersion = "0"
 func main() {
 	var (
 		proxyAddr          = flag.String("proxy", "", "proxy websocket URL, e.g. wss://multissh.example.com/agent")
-		identity           = flag.String("identity", "agent_identity", "key identifying this agent to the proxy")
-		hostKey            = flag.String("host-key", "agent_host_key", "host key of the embedded ssh server")
+		hostKey            = flag.String("host-key", "agent_host_key", "host key of the embedded ssh server; it also signs this agent in to the proxy")
 		authKeys           = flag.String("authorized-keys", "agent_authorized_keys", "keys allowed to log in here")
 		proxyHost          = flag.String("proxy-host", "", "override the HTTP Host header for ws/wss (use when DNS is unavailable)")
-		idCert             = flag.String("identity-cert", "agent_identity-cert.pub", "certificate naming this machine, issued by the proxy")
+		certFile           = flag.String("cert", "agent_host_key-cert.pub", "certificate on the host key naming this machine, issued by the proxy")
 		caFile             = flag.String("ca", "proxy_ca.pub", "the proxy's certificate authority, pinned")
-		showKeys           = flag.Bool("show-keys", false, "create the keys if absent, print their public halves, and exit")
+		showKeys           = flag.Bool("show-keys", false, "create the host key if absent, print its public half, and exit")
 		logFile            = flag.String("log", "", "append logs to this file instead of stderr")
 		hsTimeout          = flag.Duration("handshake-timeout", embeddedHandshakeTimeout, "how long a tunnel may stay silent before the embedded server closes it")
 		allowTCPForwarding = flag.Bool("allow-tcp-forwarding", true, "allow authenticated users to forward TCP connections from this agent")
 		selfUpdate         = flag.Bool("self-update", true, "check for signed updates on Linux and macOS")
 		updateChannel      = flag.String("update-channel", "stable", "signed update channel: stable or beta")
+
+		// Removed in protocol v2. Still parsed, so that a service installed
+		// before then fails with a reason in its log rather than with a usage
+		// dump that names neither the cause nor the fix.
+		oldIdentity = flag.String("identity", "", "removed: the agent signs in with -host-key")
+		oldIDCert   = flag.String("identity-cert", "", "removed: see -cert")
 	)
 	flag.Parse()
 	embeddedHandshakeTimeout = *hsTimeout
@@ -99,6 +104,12 @@ func main() {
 		log.SetFlags(log.Ldate | log.Ltime)
 	}
 
+	if *oldIdentity != "" || *oldIDCert != "" {
+		log.Fatalf("this agent signs in to the proxy with its host key and has no separate identity key " +
+			"(-identity and -identity-cert are gone since protocol v2). Re-enrol: run the installer again " +
+			"with --reenroll (-Reenroll on Windows). It keeps agent_host_key, so the machine keeps its name.")
+	}
+
 	if !release.IsChannel(*updateChannel) {
 		log.Fatal("-update-channel must be stable or beta")
 	}
@@ -107,47 +118,49 @@ func main() {
 		log.Fatalf("agent supervisor: %v", err)
 	}
 
-	idSigner, err := sshx.LoadOrCreateHostKey(*identity)
-	if err != nil {
-		log.Fatalf("identity: %v", err)
-	}
 	hostSigner, err := sshx.LoadOrCreateHostKey(*hostKey)
 	if err != nil {
 		log.Fatalf("host key: %v", err)
 	}
-	// Enrolment needs the public halves before there is a certificate to run
+	// Enrolment needs the public half before there is a certificate to run
 	// with. Doing it here means the installer needs no ssh-keygen, which a
 	// minimal container or a stock Windows box may not have.
 	if *showKeys {
-		fmt.Printf("identity %s", ssh.MarshalAuthorizedKey(idSigner.PublicKey()))
 		fmt.Printf("host %s", ssh.MarshalAuthorizedKey(hostSigner.PublicKey()))
 		return
 	}
 
-	log.Printf("agent identity  %s", ssh.FingerprintSHA256(idSigner.PublicKey()))
-	log.Printf("embedded hostkey %s", ssh.FingerprintSHA256(hostSigner.PublicKey()))
+	log.Printf("host key %s", ssh.FingerprintSHA256(hostSigner.PublicKey()))
 
 	// The certificate carries our names, so the proxy need not remember us.
 	// The name we present must match a principal in it.
-	cert, err := sshx.LoadCert(*idCert)
+	//
+	// It is a *user* certificate on the host key: it signs this agent in to
+	// the proxy and nothing else. The embedded server still presents the
+	// plain host key to users, never a certificate. If the proxy certified it
+	// as a host key, a compromised proxy could mint one for a machine it
+	// controls and impersonate this target to the user with no warning. On
+	// trust-on-first-use it cannot, and the canonical name commits to this key
+	// so the user can check it by eye. Using one key for both is safe; see
+	// docs/design-notes.md.
+	cert, err := sshx.LoadCert(*certFile)
 	if err != nil {
-		log.Fatalf("identity certificate: %v (enrol this machine first)", err)
+		log.Fatalf("certificate: %v (enrol this machine first)", err)
 	}
-	authSigner, err := ssh.NewCertSigner(cert, idSigner)
+	if !sshx.SameKey(cert.Key, hostSigner.PublicKey()) {
+		log.Fatalf("certificate %s is not on this host key (%s), perhaps one from before protocol v2; re-enrol",
+			*certFile, ssh.FingerprintSHA256(hostSigner.PublicKey()))
+	}
+	authSigner, err := ssh.NewCertSigner(cert, hostSigner)
 	if err != nil {
-		log.Fatalf("identity certificate: %v", err)
+		log.Fatalf("certificate: %v", err)
 	}
 	if len(cert.ValidPrincipals) == 0 {
-		log.Fatalf("identity certificate carries no name")
+		log.Fatalf("certificate carries no name")
 	}
 	canonical := cert.ValidPrincipals[0]
 	log.Printf("canonical name %s", canonical)
 
-	// The embedded server keeps a plain host key on purpose. If the proxy
-	// certified it, a compromised proxy could mint one for a machine it
-	// controls and impersonate this target to the user with no warning. On
-	// trust-on-first-use it cannot, and the canonical name above commits to
-	// this key so the user can check it by eye.
 	if !sshx.VerifyCanonicalName(canonical, hostSigner.PublicKey()) {
 		log.Fatalf("certificate names %q but that does not match this host key; re-enrol", canonical)
 	}
@@ -343,18 +356,6 @@ func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, 
 			addr, sshx.DescribeProtocol(pv), sshx.DescribeProtocol(sshx.ProtocolVersion))
 	}
 	log.Printf("registered with proxy at %s", addr)
-
-	// Tell the proxy which host key this machine's embedded server presents.
-	// It cannot derive that from the canonical name -- the name commits to the
-	// key through a one-way hash -- and without it the listing has nothing to
-	// show someone confirming the key ssh offers on first connect.
-	//
-	// Sent, not asked for: the proxy checks it against the name before
-	// believing it, so a wrong one is caught there rather than trusted here.
-	if _, _, err := client.SendRequest(sshx.HostKeyRequestType, false,
-		sshx.MarshalHostKeyReport(hostSigner.PublicKey())); err != nil {
-		log.Printf("could not report the host key: %v", err)
-	}
 
 	// Keep the NAT mapping alive from the inside; consumer routers can expire
 	// idle entries in well under a minute.

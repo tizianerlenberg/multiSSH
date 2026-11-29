@@ -26,7 +26,8 @@ irm https://multissh.example.com/install.ps1 | iex                    # windows,
 ```
 
 Re-running the POSIX installer on an enrolled machine restarts the agent to
-check for a signed release. `--reenroll` requests fresh enrolment. Set startup
+check for a signed release. `--reenroll` requests fresh enrolment, keeping the host key and so the
+machine's name. Set startup
 options at enrolment by passing `--update-channel=beta` or `--no-self-update`
 to `install.sh`. On an existing Linux or macOS install, edit the systemd unit
 or launchd plist to pass `-update-channel=beta` or `-self-update=false` and
@@ -107,7 +108,7 @@ sudo systemctl reload multissh-proxy
 
 Passwords are argon2id-hashed with a lifetime chosen when created, `/enroll` is
 rate limited, and enrolment writes nothing to the proxy — so none of this adds
-anything to back up. A revoked identity key is refused at `/enroll` too, rather
+anything to back up. A revoked host key is refused at `/enroll` too, rather
 than being handed a certificate that would then fail forever at connect time.
 
 Every certificate `/enroll` issues names the password it was issued with, and
@@ -242,6 +243,60 @@ them. The agent hashes **its own executable** at startup and reports that, so
 what you see is the binary a machine is really running rather than what someone
 recorded at install time — the two drift apart the moment an update half
 finishes.
+
+## Migrating to host key authentication (protocol v2)
+
+Agents used to carry two keys: a host key for their embedded server and a
+separate identity key for signing in to the proxy. From protocol v2 there is
+one, the host key, with the proxy's certificate on it (`agent_host_key-cert.pub`);
+see [One key per machine](design-notes.md#one-key-per-machine). The change is
+deliberately **big bang**, with no period in which both are accepted:
+
+- a v2 proxy refuses every older agent by version, before authentication,
+  whatever `-min-agent-protocol` says, and the banner tells the agent's log to
+  re-enrol;
+- a v2 agent started with the old `-identity` flags stops and says the same;
+- `manage.sh --update` (and `deploy/update-agents.sh`, which runs the same
+  update) refuses an install from before v2 instead of swapping the binary
+  under arguments it no longer understands;
+- `/enroll` refuses a request from an old installer that still sends an
+  identity key.
+
+Once the proxy is upgraded, old agents can no longer connect, so the
+reinstall in step 4 needs some other way onto each machine (its ordinary ssh,
+a console). Plan for that before starting.
+
+1. **Upgrade the proxy** (`deploy/push.sh`, `install-proxy.sh`). Old agents
+   drop off from here on.
+2. **Start with an empty ledger and an empty revocation list.** Both hold
+   identity key fingerprints that nothing presents any more. A stale ledger is
+   worse than useless: it binds every friendly name to an identity key, so each
+   machine would come back reachable under its canonical name only. Move the
+   files aside rather than editing them, then reload:
+
+   ```bash
+   cd /var/lib/multissh
+   sudo mv friendly_labels friendly_labels.pre-v2
+   sudo mv revoked_keys revoked_keys.pre-v2
+   sudo systemctl reload multissh-proxy
+   ```
+
+   If you know the **host** key of a machine you had revoked, revoke that
+   again (`-revoke SHA256:…`); the old list cannot be carried over.
+3. **Rotate every enrolment password** (`-list-passwords`, `-remove-password`,
+   `-add-password`, then reload; see
+   [Managing enrolment passwords](#managing-enrolment-passwords)). The empty
+   revocation list no longer bars anything, so this is what stops a machine you
+   had revoked from simply enrolling again with its host key.
+4. **Reinstall every agent, keeping `agent_host_key`.** Re-run the installer
+   with `--reenroll` (`-Reenroll` on Windows) and a new password. It keeps the
+   host key, so the canonical name and every user's `known_hosts` entry stay
+   valid, and it removes the old identity key files. For a machine you sign
+   offline, run `multissh-proxy -sign agent_host_key.pub -sign-label <name>`
+   and install with the resulting `agent_host_key-cert.pub`.
+
+Users change nothing: the proxy is still trusted through `@cert-authority` for
+itself only, and targets keep their host keys.
 
 ## Changing who can log in
 

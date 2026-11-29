@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -147,33 +148,28 @@ func TestConnectionsDeduplicates(t *testing.T) {
 	}
 }
 
-// A host key report is believed only when it reproduces the name the agent is
-// registered under, so the listing cannot be made to advertise a fingerprint
-// that does not belong to that name.
-func TestSetHostFPCoversEveryNameOfOneMachine(t *testing.T) {
+// The listing's one fingerprint is the one the machine authenticated with,
+// under every name it holds, and nobody else's.
+func TestListingShowsTheAuthenticatedKey(t *testing.T) {
 	reg := newRegistry()
 	conn, other := &fakeConn{}, &fakeConn{}
-	reg.add("laptop.aaaa", conn, "SHA256:one", 1, "", "", "")
-	reg.add("laptop", conn, "SHA256:one", 1, "", "", "")
-	reg.add("server.bbbb", other, "SHA256:two", 1, "", "", "")
-
-	reg.setHostFP(conn, "SHA256:hostkey")
+	reg.add("laptop.aaaa", conn, "SHA256:one", 2, "", "", "")
+	reg.add("laptop", conn, "SHA256:one", 2, "", "", "")
+	reg.add("server.bbbb", other, "SHA256:two", 2, "", "", "")
 
 	list := reg.listing()
 	if len(list) != 2 {
 		t.Fatalf("listing has %d rows", len(list))
 	}
 	for _, row := range list {
-		switch row.Canonical {
-		case "laptop.aaaa":
-			if row.HostFP != "SHA256:hostkey" {
-				t.Errorf("host key missing from the row: %+v", row)
-			}
-		case "server.bbbb":
-			if row.HostFP != "" {
-				t.Errorf("another machine picked up the host key: %+v", row)
-			}
+		want := map[string]string{"laptop.aaaa": "SHA256:one", "server.bbbb": "SHA256:two"}[row.Canonical]
+		if row.FP != want {
+			t.Errorf("row %+v, want fingerprint %s", row, want)
 		}
+	}
+	out := renderListing(list, nil, nil, false, time.Now(), time.Hour)
+	if !strings.Contains(out, "host key  SHA256:one") || strings.Contains(out, "identity") {
+		t.Errorf("listing:\n%s", out)
 	}
 }
 
