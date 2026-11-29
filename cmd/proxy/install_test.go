@@ -33,7 +33,7 @@ func renderedInstaller(t *testing.T, builds map[string]string) string {
 	}
 
 	return installScript(newDistributor(dir), caPub,
-		"https://multissh.example.com", []string{"wss://multissh.example.com/agent"})
+		"https://multissh.example.com", []string{"wss://multissh.example.com/agent"}, true)
 }
 
 // The generated script must at least parse. A syntax error would only surface

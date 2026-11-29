@@ -16,11 +16,29 @@ import (
 // the list used to mean re-enrolling every target, which is impossible in the
 // situation this tool exists for.
 
-// SignCert issues a certificate for pub. A validity of zero never expires,
+// Certificate extensions recording how an agent certificate was issued. Both
+// are informational: the proxy reads them to sort its listing, and nothing
+// grants or refuses access on them. Extensions, not critical options, so an
+// agent or an OpenSSH implementation that does not know them ignores them --
+// which is why they need no protocol version.
+//
+// -sign marks its certificates too. Without a positive marker, a certificate
+// issued offline would be indistinguishable from one enrolled with a password
+// before this marking existed, and those older enrolments would be presented
+// as the more trusted kind.
+const (
+	// ExtEnrolledBy carries "password:<name>" on a certificate /enroll issued.
+	ExtEnrolledBy = "enrolled-by@multissh"
+	// ExtSignedOffline is present, empty, on a certificate -sign issued.
+	ExtSignedOffline = "signed-offline@multissh"
+)
+
+// SignCert issues a certificate for pub. ext becomes the certificate's
+// extensions, and may be nil. A validity of zero never expires,
 // which is deliberate for a rescue tool: a machine that has been switched off
 // longer than its certificate lasts would otherwise lock itself out, and
 // revocation is the better lever for removing access.
-func SignCert(ca ssh.Signer, pub ssh.PublicKey, certType uint32, keyID string, principals []string, validity time.Duration) (*ssh.Certificate, error) {
+func SignCert(ca ssh.Signer, pub ssh.PublicKey, certType uint32, keyID string, principals []string, validity time.Duration, ext map[string]string) (*ssh.Certificate, error) {
 	var serial [8]byte
 	if _, err := rand.Read(serial[:]); err != nil {
 		return nil, err
@@ -41,6 +59,7 @@ func SignCert(ca ssh.Signer, pub ssh.PublicKey, certType uint32, keyID string, p
 		// been offline, and whose clock may be well out as a result.
 		ValidAfter:  uint64(time.Now().Add(-10 * time.Minute).Unix()),
 		ValidBefore: validBefore,
+		Permissions: ssh.Permissions{Extensions: ext},
 	}
 	if err := cert.SignCert(rand.Reader, ca); err != nil {
 		return nil, err

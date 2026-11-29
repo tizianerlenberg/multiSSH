@@ -203,6 +203,8 @@ type registration struct {
 	proto    int
 	build    string
 	platform string
+	// origin is how the certificate was issued; see origin.go.
+	origin string
 	// hostFP is the fingerprint of the agent's *host* key, as ssh prints it on
 	// first connect. Reported by the agent and checked against the canonical
 	// name before it is stored, so it can be compared with what a client is
@@ -219,6 +221,7 @@ type target struct {
 	Build     string
 	Platform  string
 	HostFP    string
+	Origin    string
 }
 
 // registry tracks which agents are currently connected. A target appears under
@@ -240,14 +243,14 @@ func newRegistry() *registry { return &registry{m: make(map[string]registration)
 // connection must win. A *different* key claiming a name that is already taken
 // is refused. Allowing it to evict instead would let two machines kick each
 // other off forever, leaving neither reliably reachable.
-func (r *registry) add(name string, conn ssh.Conn, fp string, proto int, build, platform string) error {
+func (r *registry) add(name string, conn ssh.Conn, fp string, proto int, build, platform, origin string) error {
 	r.mu.Lock()
 	old, existed := r.m[name]
 	if existed && old.fp != fp {
 		r.mu.Unlock()
 		return fmt.Errorf("%q is held by a different machine (%s)", name, old.fp)
 	}
-	r.m[name] = registration{conn: conn, fp: fp, proto: proto, build: build, platform: platform}
+	r.m[name] = registration{conn: conn, fp: fp, proto: proto, build: build, platform: platform, origin: origin}
 	r.mu.Unlock()
 
 	if existed && old.conn != conn {
@@ -275,7 +278,9 @@ func (r *registry) get(name string) (ssh.Conn, bool) {
 }
 
 // listing pairs each canonical name with the friendly name pointing at the
-// same connection, so `ssh proxy` can show both.
+// same connection, so `ssh proxy` can show both. Ordered by trust class first
+// (see origin.go), then by name, so every consumer lists offline-signed
+// machines before enrolled ones.
 func (r *registry) listing() []target {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -289,7 +294,13 @@ func (r *registry) listing() []target {
 			friendly[reg.conn] = name
 		}
 	}
-	sort.Strings(canonical)
+	sort.Slice(canonical, func(i, j int) bool {
+		ci, cj := classOf(r.m[canonical[i]].origin), classOf(r.m[canonical[j]].origin)
+		if ci != cj {
+			return ci < cj
+		}
+		return canonical[i] < canonical[j]
+	})
 
 	out := make([]target, 0, len(canonical))
 	for _, c := range canonical {
@@ -302,6 +313,7 @@ func (r *registry) listing() []target {
 			Build:     reg.build,
 			Platform:  reg.platform,
 			HostFP:    reg.hostFP,
+			Origin:    reg.origin,
 		})
 	}
 	return out
@@ -351,6 +363,7 @@ func main() {
 		distDir    = flag.String("dist", "dist", "directory of agent builds named <os>-<arch>")
 		publicURL  = flag.String("public-url", "", "how targets reach this proxy, e.g. https://multissh.example.com; enables the installer")
 		enrolValid = flag.Duration("enrol-validity", 0, "lifetime of issued certificates; 0 never expires")
+		enrolOff   = flag.Bool("disable-enrol", false, "switch /enroll off: machines are added only with -sign; the installer still updates existing ones")
 		sshHost    = flag.String("ssh-host", "", "how users reach the ssh listener, e.g. proxy.example.com -p 2022; shown on the landing page and by `ssh proxy find|config`")
 		staleAfter = flag.Duration("stale-after", 30*24*time.Hour, "flag targets not seen for this long as stale")
 		// The default accepts everything, including agents installed before
@@ -561,7 +574,7 @@ func main() {
 	// standby presents the certificate the primary issued it once.
 	var certSigner ssh.Signer
 	if ca != nil {
-		cert, err := sshx.SignCert(ca, signer.PublicKey(), ssh.HostCert, "multissh-proxy", nil, 0)
+		cert, err := sshx.SignCert(ca, signer.PublicKey(), ssh.HostCert, "multissh-proxy", nil, 0, nil)
 		if err != nil {
 			log.Fatalf("host certificate: %v", err)
 		}
@@ -681,6 +694,9 @@ func main() {
 				"proto":     strconv.Itoa(proto),
 				"build":     sshx.ParseAgentBuild(c.ClientVersion()),
 				"platform":  sshx.ParseAgentPlatform(c.ClientVersion()),
+				// Read from the certificate the authority signed, so the
+				// agent cannot choose it.
+				"origin": certOrigin(cert),
 			}
 			// Take a friendly name only if it is a valid one. It is written to
 			// the ledger, the last-seen file and the log, so a principal
@@ -710,15 +726,6 @@ func main() {
 		if ca == nil {
 			log.Print("standby: serving no installer, since enrolment needs the private authority key")
 		} else {
-			pws, err := loadPasswords(*pwFile)
-			if err != nil {
-				log.Fatalf("passwords: %v", err)
-			}
-			if len(pws) == 0 {
-				log.Printf("no enrolment passwords yet; create one with -add-password")
-			}
-			argonSlots = make(chan struct{}, enrolSlots(*enrolConc))
-			log.Printf("enrolment checks at most %d at once", cap(argonSlots))
 			hashes, version := dist.snapshot()
 			log.Printf("installer at %s/install.sh, %d build(s), version %s", *publicURL, len(hashes), version)
 			extra = &httpExtras{
@@ -727,18 +734,35 @@ func main() {
 				baseURL:  strings.TrimSuffix(*publicURL, "/"),
 				proxies:  agentURLs(*publicURL, *wsPath),
 				caPub:    caPub,
-				enrol: &enroller{
-					ca:        ca,
-					usersFile: *usersFile,
-					proxies:   agentURLs(*publicURL, *wsPath),
-					limit:     newLimiter(enrolRateWindow, enrolRateBurst),
-					validity:  *enrolValid,
-					revoked:   revoked,
-					trusted:   trusted,
-				},
 			}
-			extra.enrol.passwords.Store(&pws)
 		}
+	}
+	// Switched off, /enroll does no work at all: the password file is not
+	// read, no argon2id runs, and the endpoint, the installer and the page say
+	// that enrolment is off without mentioning a password. The installer is
+	// still served, because updating an installed machine needs it.
+	if extra != nil && *enrolOff {
+		log.Print("enrolment is switched off (-disable-enrol); machines are added with -sign")
+	} else if extra != nil {
+		pws, err := loadPasswords(*pwFile)
+		if err != nil {
+			log.Fatalf("passwords: %v", err)
+		}
+		if len(pws) == 0 {
+			log.Printf("no enrolment passwords yet; create one with -add-password")
+		}
+		argonSlots = make(chan struct{}, enrolSlots(*enrolConc))
+		log.Printf("enrolment checks at most %d at once", cap(argonSlots))
+		extra.enrol = &enroller{
+			ca:        ca,
+			usersFile: *usersFile,
+			proxies:   agentURLs(*publicURL, *wsPath),
+			limit:     newLimiter(enrolRateWindow, enrolRateBurst),
+			validity:  *enrolValid,
+			revoked:   revoked,
+			trusted:   trusted,
+		}
+		extra.enrol.passwords.Store(&pws)
 	}
 
 	// SIGHUP re-reads everything that can change without a restart. Restarting
@@ -771,7 +795,7 @@ func main() {
 				log.Printf("reload: last-seen: %v (keeping the previous set)", err)
 			}
 
-			if extra != nil {
+			if extra != nil && extra.enrol != nil {
 				if n, err := extra.enrol.reload(*pwFile); err != nil {
 					log.Printf("reload: passwords: %v (keeping the previous set)", err)
 				} else {
@@ -814,7 +838,7 @@ func issueProxyHostCert(ca ssh.Signer, pubPath string) error {
 	if err != nil {
 		return err
 	}
-	cert, err := sshx.SignCert(ca, pub, ssh.HostCert, "multissh-proxy-standby", nil, 0)
+	cert, err := sshx.SignCert(ca, pub, ssh.HostCert, "multissh-proxy-standby", nil, 0, nil)
 	if err != nil {
 		return err
 	}
@@ -861,7 +885,7 @@ func issueCert(ca ssh.Signer, idPath, hostPath, label string, ledgerPath string,
 	// Both names travel in the certificate; the proxy grants the friendly one
 	// at connect time only if no other machine holds it.
 	cert, err := sshx.SignCert(ca, idPub, ssh.UserCert, canonical,
-		[]string{canonical, label}, validity)
+		[]string{canonical, label}, validity, map[string]string{sshx.ExtSignedOffline: ""})
 	if err != nil {
 		return err
 	}
@@ -961,7 +985,8 @@ func serve(addr, kind string, cfg *ssh.ServerConfig, h connHandler, limit *slots
 // httpExtras are the enrolment routes, served beside the agent websocket on
 // the same listener so one reverse-proxy entry covers everything.
 type httpExtras struct {
-	dist     *distributor
+	dist *distributor
+	// enrol is nil when enrolment is switched off (-disable-enrol).
 	enrol    *enroller
 	userHost string
 	baseURL  string
@@ -1032,15 +1057,19 @@ func serveWebSocket(addr, path, kind string, cfg *ssh.ServerConfig, h connHandle
 	if extra != nil {
 		mux.HandleFunc("/install.sh", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/x-shellscript")
-			io.WriteString(w, installScript(extra.dist, extra.caPub, extra.baseURL, extra.proxies))
+			io.WriteString(w, installScript(extra.dist, extra.caPub, extra.baseURL, extra.proxies, extra.enrol != nil))
 		})
 		mux.HandleFunc("/install.ps1", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			io.WriteString(w, installPowerShell(extra.dist, extra.caPub, extra.baseURL, extra.proxies))
+			io.WriteString(w, installPowerShell(extra.dist, extra.caPub, extra.baseURL, extra.proxies, extra.enrol != nil))
 		})
 		mux.HandleFunc("/dist/", extra.dist.serveBinary)
-		mux.HandleFunc("/", serveLanding(extra.dist, extra.baseURL, extra.userHost))
-		mux.HandleFunc("/enroll", extra.enrol.handle)
+		mux.HandleFunc("/", serveLanding(extra.dist, extra.baseURL, extra.userHost, extra.enrol != nil))
+		if extra.enrol != nil {
+			mux.HandleFunc("/enroll", extra.enrol.handle)
+		} else {
+			mux.HandleFunc("/enroll", enrolSwitchedOff)
+		}
 	}
 	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
@@ -1073,6 +1102,7 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 	proto, _ := strconv.Atoi(conn.Permissions.Extensions["proto"])
 	build := conn.Permissions.Extensions["build"]
 	platform := conn.Permissions.Extensions["platform"]
+	origin := conn.Permissions.Extensions["origin"]
 
 	// Answer keepalives, accept a host key report, refuse everything else --
 	// tcpip-forward included.
@@ -1109,7 +1139,7 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 
 	// The canonical name is derived from the agent's own host key, so a clash
 	// here means someone ground a key or replayed a certificate. Refuse.
-	if err := reg.add(canonical, conn, fp, proto, build, platform); err != nil {
+	if err := reg.add(canonical, conn, fp, proto, build, platform, origin); err != nil {
 		log.Printf("REFUSING agent from %s: %v; arriving key %s", conn.RemoteAddr(), err, fp)
 		conn.Close()
 		return
@@ -1125,7 +1155,7 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 			log.Printf("agent %q wanted the name %q, which belongs to another machine; "+
 				"it is reachable canonically only", canonical, friendly)
 		default:
-			if err := reg.add(friendly, conn, fp, proto, build, platform); err != nil {
+			if err := reg.add(friendly, conn, fp, proto, build, platform, origin); err != nil {
 				log.Printf("agent %q could not take %q: %v", canonical, friendly, err)
 			} else {
 				names = append(names, friendly)
@@ -1133,13 +1163,13 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 		}
 	}
 
-	seen.seen(canonical)
+	seen.seen(canonical, origin)
 	// The fingerprint is logged on the way in, not only when something goes
 	// wrong: it is the handle -revoke takes, so it has to be obtainable from a
 	// machine that is behaving normally.
-	log.Printf("agent registered from %s as %s, protocol %s, build %s, identity %s",
+	log.Printf("agent registered from %s as %s, protocol %s, build %s, identity %s, %s",
 		conn.RemoteAddr(), strings.Join(names, " and "), sshx.DescribeProtocol(proto),
-		describeBuild(build), fp)
+		describeBuild(build), fp, originNote(origin))
 
 	// The agent sends its own keepalives, but nothing here would notice them
 	// stopping. Without probing from this side, a half-open connection (a
@@ -1151,7 +1181,7 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 	go probeLiveness(conn, canonical, stop)
 
 	conn.Wait() // blocks until the connection dies
-	seen.seen(canonical)
+	seen.seen(canonical, origin)
 	for _, n := range names {
 		reg.remove(n, conn)
 	}
@@ -1274,69 +1304,7 @@ func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter 
 				continue
 			}
 			list := reg.listing()
-			missing := notConnected(list, seen)
-
-			// Widths come from the data. Fixed ones truncated nothing but
-			// misaligned everything the moment a name outgrew them, which for
-			// a canonical name -- a label plus a twelve-character hash -- is
-			// most of the time.
-			nameW, canonW, platW := len("name"), len("address"), 0
-			for _, t := range list {
-				nameW = max(nameW, len(t.Friendly))
-				canonW = max(canonW, len(t.Canonical))
-				platW = max(platW, len(t.Platform))
-			}
-
-			fmt.Fprintf(ch, "\r\n multiSSH proxy\r\n")
-
-			if len(list) == 0 {
-				fmt.Fprintf(ch, "\r\n no targets are connected right now.\r\n")
-			} else {
-				fmt.Fprintf(ch, "\r\n ONLINE (%d)\r\n\r\n", len(list))
-				for _, t := range list {
-					state := buildState(t.Build, current, knowBuilds)
-					fmt.Fprintf(ch, "   %-*s  %-*s  %-*s  %s %s\r\n",
-						nameW, t.Friendly, canonW, t.Canonical,
-						platW, t.Platform, sshx.DescribeProtocol(t.Proto), state)
-					// Two different keys, so both are named. Leaving them
-					// unlabelled invited exactly the reading that they were
-					// the same thing, or that one was checkable against the
-					// other.
-					if t.HostFP != "" {
-						fmt.Fprintf(ch, "       host key  %s\r\n", t.HostFP)
-					}
-					fmt.Fprintf(ch, "       identity  %s\r\n", t.FP)
-				}
-			}
-
-			if len(missing) > 0 {
-				fmt.Fprintf(ch, "\r\n NOT CONNECTED (%d)\r\n\r\n", len(missing))
-				anyStale := false
-				for _, m := range missing {
-					mark := " "
-					if m.When.Before(staleBefore) {
-						mark, anyStale = "!", true
-					}
-					fmt.Fprintf(ch, "   %s %-*s  last seen %s\r\n", mark, canonW, m.Name, ago(m.When))
-				}
-				if anyStale {
-					fmt.Fprintf(ch, "\r\n   ! not seen in over %s\r\n", staleAfter)
-				}
-			}
-
-			if len(list) > 0 {
-				pick := list[0].Friendly
-				if pick == "" {
-					pick = list[0].Canonical
-				}
-				fmt.Fprintf(ch, "\r\n CONNECT\r\n\r\n")
-				fmt.Fprintf(ch, "   ssh -J <thisproxy> user@%s\r\n", pick)
-				fmt.Fprintf(ch, "\r\n   The username is ignored. On first connect ssh shows the target's\r\n")
-				fmt.Fprintf(ch, "   host key fingerprint and offers a (yes/no/[fingerprint]) prompt --\r\n")
-				fmt.Fprintf(ch, "   paste the host key above into it and ssh checks it for you.\r\n")
-				fmt.Fprintf(ch, "\r\n   'identity' is a different key: the handle for -revoke.\r\n")
-			}
-			fmt.Fprintf(ch, "\r\n")
+			io.WriteString(ch, renderListing(list, notConnected(list, seen), current, knowBuilds, staleBefore, staleAfter))
 			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 			return
 		default:
@@ -1348,7 +1316,8 @@ func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter 
 	}
 }
 
-// notConnected is every remembered target that is not in list.
+// notConnected is every remembered target that is not in list, grouped by
+// trust class and, within one, oldest sighting first.
 func notConnected(list []target, seen *sightings) []sighting {
 	online := map[string]bool{}
 	for _, t := range list {
@@ -1360,6 +1329,7 @@ func notConnected(list []target, seen *sightings) []sighting {
 			missing = append(missing, k)
 		}
 	}
+	sort.SliceStable(missing, func(i, j int) bool { return classOf(missing[i].Origin) < classOf(missing[j].Origin) })
 	return missing
 }
 

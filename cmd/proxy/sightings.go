@@ -17,14 +17,25 @@ import (
 // registry only knows who is here *now*, so without this there is no way to
 // notice an absence. Advisory like the friendly-name ledger -- losing it costs
 // history, never access.
+//
+// Each line is "<name> <time> [<origin>]". The origin (see origin.go) is kept
+// so a machine that is not connected is still listed in its trust class; a
+// line without one, as written before origins were recorded, reads as
+// unmarked. A proxy from before this field skips lines that carry it, so
+// downgrading costs those machines their history -- advisory, as above.
 type sightings struct {
 	mu   sync.Mutex
 	path string
-	m    map[string]time.Time
+	m    map[string]seenRecord
+}
+
+type seenRecord struct {
+	when   time.Time
+	origin string
 }
 
 func openSightings(path string) (*sightings, error) {
-	s := &sightings{path: path, m: make(map[string]time.Time)}
+	s := &sightings{path: path, m: make(map[string]seenRecord)}
 
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
@@ -41,28 +52,38 @@ func openSightings(path string) (*sightings, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		name, stamp, ok := strings.Cut(line, " ")
-		if !ok {
+		f := strings.Fields(line)
+		if len(f) < 2 || len(f) > 3 {
 			continue
 		}
-		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(stamp)); err == nil {
-			s.m[name] = t
+		t, err := time.Parse(time.RFC3339, f[1])
+		if err != nil {
+			continue
 		}
+		rec := seenRecord{when: t}
+		// An origin that does not parse is dropped, not trusted: the file is
+		// hand-editable, and the token is printed in the listing.
+		if len(f) == 3 && validOrigin(f[2]) {
+			rec.origin = f[2]
+		}
+		s.m[f[0]] = rec
 	}
 	return s, sc.Err()
 }
 
-func (s *sightings) seen(name string) {
+func (s *sightings) seen(name, origin string) {
 	s.mu.Lock()
-	s.m[name] = time.Now().UTC()
+	s.m[name] = seenRecord{when: time.Now().UTC(), origin: origin}
 	s.mu.Unlock()
 	s.save()
 }
 
-// sighting is one target and when it was last connected.
+// sighting is one target, when it was last connected, and how its
+// certificate was issued.
 type sighting struct {
-	Name string
-	When time.Time
+	Name   string
+	When   time.Time
+	Origin string
 }
 
 // known returns every target ever seen, oldest sighting first, so the ones
@@ -72,8 +93,8 @@ func (s *sightings) known() []sighting {
 	defer s.mu.Unlock()
 
 	out := make([]sighting, 0, len(s.m))
-	for n, t := range s.m {
-		out = append(out, sighting{n, t})
+	for n, r := range s.m {
+		out = append(out, sighting{Name: n, When: r.when, Origin: r.origin})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].When.Before(out[j].When) })
 	return out
@@ -101,14 +122,19 @@ func (s *sightings) save() {
 	defer s.mu.Unlock()
 
 	var b strings.Builder
-	b.WriteString("# target\tlast seen (UTC). Advisory: losing this costs history only.\n")
+	b.WriteString("# target\tlast seen (UTC)\torigin. Advisory: losing this costs history only.\n")
 	names := make([]string, 0, len(s.m))
 	for n := range s.m {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		fmt.Fprintf(&b, "%s %s\n", n, s.m[n].Format(time.RFC3339))
+		r := s.m[n]
+		fmt.Fprintf(&b, "%s %s", n, r.when.Format(time.RFC3339))
+		if r.origin != "" {
+			fmt.Fprintf(&b, " %s", r.origin)
+		}
+		b.WriteString("\n")
 	}
 	os.WriteFile(s.path, []byte(b.String()), 0o600)
 }

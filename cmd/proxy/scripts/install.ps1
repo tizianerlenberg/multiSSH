@@ -51,6 +51,9 @@ $Proxies  = '__PROXIES__'
 $CaKey    = '__CA__'
 $Version  = '__VERSION__'
 $Hashes   = '__HASHES__'
+# 'off' when the proxy runs with -disable-enrol: updates still work, a fresh
+# install is refused before anything is asked or written.
+$Enrol    = '__ENROL__'
 
 # Two scopes, as on Linux.
 #
@@ -583,6 +586,10 @@ if ($existing -and -not $Reenroll) {
 }
 
 # ------------------------------------------------------------- install
+
+if ($Enrol -eq 'off') {
+    Die 'enrolment is switched off on this proxy; machines are added by its operator with -sign'
+}
 
 if (-not $Name) {
     $default = ($env:COMPUTERNAME).ToLower() -replace '[^a-z0-9-]', '-'
