@@ -47,6 +47,8 @@ sh deploy/check.sh       # everything CI runs, including shellcheck and pwsh
 go test ./...            # unit tests plus end-to-end, ~20s
 go test -short ./...     # unit tests only
 sh deploy/build.sh dist  # every platform
+nix build .#agent .#proxy  # the flake's packages
+nix flake check -L       # packages, modules and the NixOS VM test
 ```
 
 Run `deploy/check.sh` before pushing. Two of CI's checks need tools that are on
@@ -65,3 +67,13 @@ platforms, `sh -n` and `shellcheck` over the shell scripts, and a PowerShell
 parse check of `install.ps1`. A native Windows job exercises worker startup,
 promotion of a running image and the registration timeout. The installer
 service and scheduled task are covered by script assertions.
+
+A separate CI job runs `nix flake check`: both packages build, and a NixOS VM
+test brings up a proxy and an agent configured only through the modules and
+logs in through one to the other. `deploy/check.sh` does not run it, since it
+needs Nix and, to be quick, KVM.
+
+The packages build with a fixed `vendorHash` in `nix/package.nix`. Changing
+`go.mod` or `go.sum` changes the dependencies it hashes, and the Nix job fails
+until it is updated: set it to `lib.fakeHash`, run `nix build .#agent`, and
+copy the hash Nix reports. The Nix files are formatted with `nix fmt`.
