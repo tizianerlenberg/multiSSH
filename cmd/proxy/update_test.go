@@ -818,7 +818,7 @@ func TestPowerShellUnblocksTheDownloadedBinary(t *testing.T) {
 // not running that way.
 func TestPowerShellRestartsFromOutsideTheSession(t *testing.T) {
 	script := withoutComments(powershellInstaller(t))
-	restart := section(t, script, `^function Restart-Agent\(\$argline\) \{`, `^\}`)
+	restart := section(t, script, `^function Restart-Agent\(\$argline, \$running\) \{`, `^\}`)
 
 	// Never a stop followed by a start in the same breath: the stop takes
 	// this script with it and nothing performs the start.

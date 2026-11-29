@@ -65,9 +65,11 @@ set to targets, each change confirmed).
 CI runs `gofmt`, `go vet`, `go test -race`, a cross-compile of all five
 platforms, `sh -n` and `shellcheck` over the shell scripts, and a PowerShell
 parse check of `install.ps1`. A native Windows job exercises worker startup,
-promotion of a running image and the registration timeout. The installer
-checks for pre-existing state and ACLs also run on Windows. The installer
-service and scheduled task are covered by script assertions.
+promotion of a running image and the registration timeout. On Windows, the
+installer tests check pre-existing state and ACLs and run `-Rollback` with a
+mapped executable. They verify restoration after a failed swap and exercise
+the restart fallback. The installer service and scheduled task are covered
+by script assertions.
 
 A separate CI job runs `nix flake check`: both packages build, and a NixOS VM
 test brings up a proxy and an agent configured only through the modules and

@@ -52,6 +52,16 @@ manifest and files pass the ownership and access checks.
 See [Update trust](operations.md#update-trust) for signed update checks and
 migration from older management scripts.
 
+To restore the saved `multissh-agent.exe.prev` from the state directory's
+`manage.ps1`, run the script with `-Rollback` and the matching `-Scope system`
+or `-Scope user`. Use elevated PowerShell for the system service. Rollback
+can replace the executable while the agent runs. If placing the saved image
+fails, the script restores the outgoing executable. On success the installed
+service or task restarts the agent, which closes any active sessions. The
+saved image and the [release floor](operations.md#publishing-signed-releases)
+are preserved. Installations with an older `manage.ps1` need the current
+script for rollback while running.
+
 When the other scope is already installed, the suggested name avoids the one it
 holds — `winbox-user` beside `winbox` — because both agents can ask for a
 friendly name but only one can have it, and the loser is reachable under its
