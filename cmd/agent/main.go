@@ -334,24 +334,41 @@ func canonicalAddr(target string) string {
 	return net.JoinHostPort(u.Host, "80")
 }
 
+// handshakeProxy bounds SSH negotiation separately from the WebSocket upgrade.
+func handshakeProxy(raw net.Conn, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
+	if cfg.Timeout > 0 {
+		if err := raw.SetDeadline(time.Now().Add(cfg.Timeout)); err != nil {
+			raw.Close()
+			return nil, err
+		}
+	}
+	conn, chans, reqs, err := ssh.NewClientConn(raw, addr, cfg)
+	if err != nil {
+		return nil, err // NewClientConn closes raw on failure.
+	}
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return ssh.NewClient(conn, chans, reqs), nil
+}
+
 // session holds one registration open until the connection dies.
 func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string, allowTCPForwarding bool, registered func(string)) error {
 	raw, err := dialProxy(addr, wsHost, cfg.Timeout)
 	if err != nil {
 		return err
 	}
-	conn, chans, reqs, err := ssh.NewClientConn(raw, canonicalAddr(addr), cfg)
+	client, err := handshakeProxy(raw, canonicalAddr(addr), cfg)
 	if err != nil {
-		raw.Close()
 		return err
 	}
-	client := ssh.NewClient(conn, chans, reqs)
 	defer client.Close()
 
 	// A proxy ahead of this agent still serves it -- refusing would strand the
 	// machine over a difference it may not even notice -- but the mismatch is
 	// worth saying out loud, since an upgrade sweep has to start somewhere.
-	if pv := sshx.ParseProxyVersion(conn.ServerVersion()); pv > sshx.ProtocolVersion {
+	if pv := sshx.ParseProxyVersion(client.ServerVersion()); pv > sshx.ProtocolVersion {
 		log.Printf("[%s] proxy speaks protocol %s, this agent %s; consider updating this machine",
 			addr, sshx.DescribeProtocol(pv), sshx.DescribeProtocol(sshx.ProtocolVersion))
 	}

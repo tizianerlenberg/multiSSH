@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"log"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -265,6 +266,31 @@ func TestEnrolCertifiesTheHostKey(t *testing.T) {
 	if _, err := f.auth(f.canonical, cert); err != nil {
 		t.Errorf("the enrolled certificate does not sign in: %v", err)
 	}
+
+	t.Run("platform validation and logging", func(t *testing.T) {
+		var logs bytes.Buffer
+		previous := log.Writer()
+		log.SetOutput(&logs)
+		t.Cleanup(func() { log.SetOutput(previous) })
+
+		platform := "linux-amd64"
+		if rec := enrol(enrolRequest{HostKey: hostLine, Platform: platform}); rec.Code != 200 {
+			t.Fatalf("enrol supported platform: %d %s", rec.Code, rec.Body)
+		}
+		if !strings.Contains(logs.String(), `("linux-amd64")`) {
+			t.Errorf("expected the quoted platform in the log, got %q", logs.String())
+		}
+		logs.Reset()
+		for _, platform := range []string{"unsupported-amd64", "linux-amd64\n\x1b"} {
+			rec := enrol(enrolRequest{HostKey: hostLine, Platform: platform})
+			if rec.Code != 400 || !strings.Contains(rec.Body.String(), "unsupported platform") {
+				t.Errorf("invalid platform %q: %d %s", platform, rec.Code, rec.Body)
+			}
+			if strings.Contains(logs.String(), platform) {
+				t.Errorf("invalid platform appeared unescaped in the log: %q", logs.String())
+			}
+		}
+	})
 
 	if rec := enrol(enrolRequest{HostKey: hostLine, IdentKey: hostLine}); rec.Code != 400 ||
 		!strings.Contains(rec.Body.String(), "predates host key authentication") {

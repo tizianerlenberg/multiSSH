@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"multissh/internal/release"
+
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
@@ -317,6 +319,11 @@ func (e *enroller) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this installer predates host key authentication; fetch install.sh or install.ps1 from this proxy again", http.StatusBadRequest)
 		return
 	}
+	// Older enrolment clients can omit this informational field.
+	if req.Platform != "" && !release.IsPlatform(req.Platform) {
+		http.Error(w, "unsupported platform", http.StatusBadRequest)
+		return
+	}
 	hostPub, err := parseAuthorizedKey(req.HostKey)
 	if _, isCert := hostPub.(*ssh.Certificate); err != nil || isCert {
 		http.Error(w, "bad host key", http.StatusBadRequest)
@@ -363,7 +370,7 @@ func (e *enroller) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	logf("enrolled %s (%s) with password %q from %s", canonical, req.Platform, used, who)
+	logf("enrolled %s (%q) with password %q from %s", canonical, req.Platform, used, who)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(enrolResponse{
 		Certificate: string(ssh.MarshalAuthorizedKey(cert)),

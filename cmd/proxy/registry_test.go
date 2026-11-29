@@ -39,18 +39,18 @@ func TestReconnectReplacesGhost(t *testing.T) {
 	reg := newRegistry()
 	ghost, live := &fakeConn{}, &fakeConn{}
 
-	if err := reg.add("laptop.abc", ghost, "SHA256:same", 1, "", "", ""); err != nil {
+	if err := reg.add("laptop.abc", &registration{conn: ghost, fp: "SHA256:same", proto: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.add("laptop.abc", live, "SHA256:same", 1, "", "", ""); err != nil {
+	if err := reg.add("laptop.abc", &registration{conn: live, fp: "SHA256:same", proto: 1}); err != nil {
 		t.Fatalf("same machine was refused on reconnect: %v", err)
 	}
 
-	got, ok := reg.get("laptop.abc")
-	if !ok {
+	got := reg.get("laptop.abc")
+	if got == nil {
 		t.Fatal("target vanished after reconnect")
 	}
-	if got != ssh.Conn(live) {
+	if got.conn != live {
 		t.Error("registry still points at the stale connection")
 	}
 	if !ghost.isClosed() {
@@ -66,16 +66,16 @@ func TestDifferentKeyCannotStealAName(t *testing.T) {
 	reg := newRegistry()
 	holder, impostor := &fakeConn{}, &fakeConn{}
 
-	if err := reg.add("laptop", holder, "SHA256:mine", 1, "", "", ""); err != nil {
+	if err := reg.add("laptop", &registration{conn: holder, fp: "SHA256:mine", proto: 1}); err != nil {
 		t.Fatal(err)
 	}
-	err := reg.add("laptop", impostor, "SHA256:theirs", 1, "", "", "")
+	err := reg.add("laptop", &registration{conn: impostor, fp: "SHA256:theirs", proto: 1})
 	if err == nil {
 		t.Fatal("a different key was allowed to take a held name")
 	}
 
-	got, _ := reg.get("laptop")
-	if got != ssh.Conn(holder) {
+	got := reg.get("laptop")
+	if got == nil || got.conn != holder {
 		t.Error("the holder lost its name to the impostor")
 	}
 	if holder.isClosed() {
@@ -88,18 +88,18 @@ func TestRemoveOnlyAffectsTheCurrentConnection(t *testing.T) {
 	reg := newRegistry()
 	ghost, live := &fakeConn{}, &fakeConn{}
 
-	reg.add("laptop.abc", ghost, "SHA256:same", 1, "", "", "")
-	reg.add("laptop.abc", live, "SHA256:same", 1, "", "", "")
+	reg.add("laptop.abc", &registration{conn: ghost, fp: "SHA256:same", proto: 1})
+	reg.add("laptop.abc", &registration{conn: live, fp: "SHA256:same", proto: 1})
 
 	// The ghost's handler now unwinds and cleans up after itself.
 	reg.remove("laptop.abc", ghost)
 
-	if _, ok := reg.get("laptop.abc"); !ok {
+	if reg.get("laptop.abc") == nil {
 		t.Fatal("the live registration was removed by the connection it replaced")
 	}
 
 	reg.remove("laptop.abc", live)
-	if _, ok := reg.get("laptop.abc"); ok {
+	if reg.get("laptop.abc") != nil {
 		t.Error("the live connection could not remove itself")
 	}
 }
@@ -111,9 +111,9 @@ func TestListingPairsNames(t *testing.T) {
 	reg := newRegistry()
 	one, two := &fakeConn{}, &fakeConn{}
 
-	reg.add("laptop.aaaa", one, "SHA256:one", 1, "", "", "")
-	reg.add("laptop", one, "SHA256:one", 1, "", "", "")
-	reg.add("server.bbbb", two, "SHA256:two", 0, "", "", "") // no friendly name
+	reg.add("laptop.aaaa", &registration{conn: one, fp: "SHA256:one", proto: 1})
+	reg.add("laptop", &registration{conn: one, fp: "SHA256:one", proto: 1})
+	reg.add("server.bbbb", &registration{conn: two, fp: "SHA256:two", proto: 0}) // no friendly name
 
 	list := reg.listing()
 	if len(list) != 2 {
@@ -136,8 +136,8 @@ func TestListingPairsNames(t *testing.T) {
 func TestConnectionsDeduplicates(t *testing.T) {
 	reg := newRegistry()
 	conn := &fakeConn{}
-	reg.add("laptop.aaaa", conn, "SHA256:one", 1, "", "", "")
-	reg.add("laptop", conn, "SHA256:one", 1, "", "", "")
+	reg.add("laptop.aaaa", &registration{conn: conn, fp: "SHA256:one", proto: 1})
+	reg.add("laptop", &registration{conn: conn, fp: "SHA256:one", proto: 1})
 
 	got := reg.connections()
 	if len(got) != 1 {
@@ -153,9 +153,9 @@ func TestConnectionsDeduplicates(t *testing.T) {
 func TestListingShowsTheAuthenticatedKey(t *testing.T) {
 	reg := newRegistry()
 	conn, other := &fakeConn{}, &fakeConn{}
-	reg.add("laptop.aaaa", conn, "SHA256:one", 2, "", "", "")
-	reg.add("laptop", conn, "SHA256:one", 2, "", "", "")
-	reg.add("server.bbbb", other, "SHA256:two", 2, "", "", "")
+	reg.add("laptop.aaaa", &registration{conn: conn, fp: "SHA256:one", proto: 2})
+	reg.add("laptop", &registration{conn: conn, fp: "SHA256:one", proto: 2})
+	reg.add("server.bbbb", &registration{conn: other, fp: "SHA256:two", proto: 2})
 
 	list := reg.listing()
 	if len(list) != 2 {

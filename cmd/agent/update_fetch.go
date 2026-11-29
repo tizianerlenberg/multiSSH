@@ -86,37 +86,48 @@ func (s releaseSource) read(ctx context.Context, name string, limit int64) ([]by
 	return data, err
 }
 
-func (s releaseSource) candidate(ctx context.Context, channel, platform, keys, exe string, floor uint64) (release.Manifest, string, error) {
-	manifest, err := s.read(ctx, "manifest.json", release.MaxManifest)
+type signedRelease struct {
+	release.Manifest
+	raw       []byte
+	signature []byte
+}
+
+func (s releaseSource) candidate(ctx context.Context, channel, platform, keys, exe string, floor uint64) (signedRelease, string, error) {
+	raw, err := s.read(ctx, "manifest.json", release.MaxManifest)
 	if err != nil {
-		return release.Manifest{}, "", err
+		return signedRelease{}, "", err
 	}
-	m, err := release.ParseManifest(manifest)
+	m, err := release.ParseManifest(raw)
 	if err != nil {
-		return m, "", err
+		return signedRelease{}, "", err
 	}
 	if m.Channel != channel || m.Platform != platform {
-		return m, "", fmt.Errorf("release is for %s/%s, expected %s/%s", m.Channel, m.Platform, channel, platform)
+		return signedRelease{}, "", fmt.Errorf("release is for %s/%s, expected %s/%s", m.Channel, m.Platform, channel, platform)
 	}
 	if m.Version <= floor {
-		return m, "", noRelease
+		return signedRelease{}, "", noRelease
 	}
-	signature, err := s.read(ctx, fmt.Sprintf("%x.sig", sha256.Sum256(manifest)), release.MaxSignature)
+	signature, err := s.read(ctx, fmt.Sprintf("%x.sig", sha256.Sum256(raw)), release.MaxSignature)
 	if err != nil {
-		return m, "", err
+		return signedRelease{}, "", err
 	}
+	signed := signedRelease{Manifest: m, raw: raw, signature: signature}
+	if err := signed.verify(keys); err != nil {
+		return signedRelease{}, "", err
+	}
+	staged, err := s.download(ctx, m.SHA256, filepath.Dir(exe), platform == "windows-amd64")
+	return signed, staged, err
+}
+
+func (s signedRelease) verify(keys string) error {
 	allowed, refused, err := sshx.LoadAuthorizedKeyOptions(keys, sshx.ReleaseOptions)
 	if err != nil {
-		return m, "", err
+		return err
 	}
 	for _, r := range refused {
 		log.Printf("update: release keys: %s: %s", keys, r)
 	}
-	if err := release.Verify(manifest, signature, allowed); err != nil {
-		return m, "", err
-	}
-	staged, err := s.download(ctx, m.SHA256, filepath.Dir(exe), platform == "windows-amd64")
-	return m, staged, err
+	return release.Verify(s.raw, s.signature, allowed)
 }
 
 func (s releaseSource) download(ctx context.Context, digest, dir string, windows bool) (path string, err error) {

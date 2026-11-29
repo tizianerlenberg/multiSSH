@@ -314,6 +314,11 @@ The routing and identity boundaries:
   including the user key fingerprint and any escaped destination. An
   unauthorized key cannot open an agent connection. Disabling forwarding
   rejects the channel with `administratively prohibited`
+- each agent connection allows eight pending tunnel opens across both names.
+  An open times out for the user after ten seconds and keeps its slot until it
+  finishes. The proxy closes the agent connection when two timed-out opens
+  are still pending, so the agent can reconnect. A late channel reply is
+  closed if the user has already received a timeout
 - an unregistered label is rejected; subsystems on the proxy are refused, and an
   `exec` runs nothing: `find` and `config` only format the listing, anything
   else gets usage and a non-zero status
@@ -329,6 +334,9 @@ The routing and identity boundaries:
   listed as origin not recorded rather than as offline-signed; a malformed
   origin cannot reach the generated config, and the deploy scripts still parse
   the grouped listing
+- `/enroll` accepts an omitted platform or one of the supported build
+  platforms. An unsupported platform gets HTTP 400, and successful
+  enrolment logs quote the platform
 - with `-disable-enrol`, `/enroll` answers 403 without a password check, and
   neither its answer nor the page at `/` mentions a password; the installer
   refuses a fresh install before asking for anything
@@ -368,7 +376,8 @@ first of them:
   `-identity` flags stops with the same advice
 - release verification accepts OpenSSH signatures, including both security-key
   formats, and rejects altered manifests or signatures, other namespaces,
-  unknown keys, ineligible versions or platforms, and binary hash mismatches
+  unknown keys, ineligible versions or platforms, and binary hash mismatches.
+  A signing key removed during the binary download cannot start a trial
 - an authorized_keys line with an option that is not implemented makes the
   key unusable for login on the proxy and on the agent, with a log line naming
   the option; release keys keep `no-touch-required` and `verify-required` and
@@ -384,6 +393,9 @@ The operational properties:
   password file leaves the previous set in force rather than disabling enrolment
 - publishing a new agent build and reloading with `SIGHUP` disconnects no agent,
   and the listing flips to `OUTDATED`
+- the agent gives the WebSocket upgrade and the outer SSH handshake separate
+  10-second deadlines. A failed handshake returns to the reconnect loop, and
+  a successful one clears the deadline before registration
 - the agent's inner handshake is bounded, so a tunnel opened and left silent is
   closed rather than held
 - `authorize.sh` adds and removes login keys, keeps a key whose removal was
