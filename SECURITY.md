@@ -35,11 +35,11 @@ lists them with their impact.
 
 The two that account for most of what a reader will notice:
 
-- **The on-target update path trusts the proxy.** `manage.sh --update`, and all
-  Windows updates, fetch an installer from the proxy and run it as root. A
-  hostile proxy can therefore run code on a target. The workstation sweep
-  (`deploy/update-agents.sh`) avoids this by pushing the binary over the
-  authenticated ssh session instead.
+- **Windows and older installers have a proxy-trusting update path.**
+  `manage.ps1 -Update` and older copies of `manage.sh --update` fetch and run
+  an installer from the proxy. Linux and macOS installations with the current
+  agent and management script verify signed self-updates against the local
+  `agent_authorized_keys`. See [Update trust](docs/operations.md#update-trust).
 - **There is no per-user access control.** Any key in `users_authorized_keys`
   reaches every registered target.
 

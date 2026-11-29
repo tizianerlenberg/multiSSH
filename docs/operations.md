@@ -25,36 +25,12 @@ curl -fsSL https://multissh.example.com/install.sh | sudo sh          # linux, m
 irm https://multissh.example.com/install.ps1 | iex                    # windows, elevated
 ```
 
-Re-running the installer on an enrolled machine updates it rather than
-enrolling a second identity; `--reenroll` forces a fresh one.
-
-### Update trust
-
-There are two ways an agent's binary gets replaced, and they trust different
-things.
-
-**The trusted way — `deploy/update-agents.sh`, from your workstation.** For
-Linux and macOS this **pushes the binary over the authenticated ssh session**,
-encrypted end-to-end to the target's host key, and installs it without the
-target fetching anything from the proxy. The proxy only relays ciphertext — the
-same reason it is out of the trust chain for your interactive sessions — so it
-cannot substitute a binary it never carries. **A proxy that has turned hostile
-cannot push code to your machines this way.** No signing key, nothing extra to
-back up: the trust anchor is the ssh user key already in the target's
-`authorized_keys`. The one bootstrap it cannot cover is the *first* install,
-which is trust-on-first-use in the proxy by necessity; every update after that
-is proxy-independent.
-
-**The proxy-trusting way — `manage.sh --update`, run on the target.** This
-fetches the installer from the proxy over HTTPS and runs it as root, with the
-hash baked into that same fetched script by the same server. So whatever can
-serve or tamper with the primary's HTTPS response can run code as root on that
-machine. This path still exists for convenience and is what **Windows** currently
-uses (the pushed path is not yet proven on real Windows hardware). Prefer the
-workstation sweep for anything you want to keep out of the proxy's reach.
-
-Either way, updates are **operator-driven** — nothing is pushed on its own, and
-the agent has no self-update path.
+Re-running the POSIX installer on an enrolled machine restarts the agent to
+check for a signed release. `--reenroll` requests fresh enrolment. Set startup
+options at enrolment by passing `--update-channel=beta` or `--no-self-update`
+to `install.sh`. On an existing Linux or macOS install, edit the systemd unit
+or launchd plist to pass `-update-channel=beta` or `-self-update=false` and
+restart the agent. Systems managed by Nix should set `-self-update=false`.
 
 It asks two things — the machine's name, defaulting to `ms-` and the hostname
 (so it never shadows the machine's ordinary ssh name), and the
@@ -62,33 +38,47 @@ enrollment password — shows every path it will touch, and takes one
 confirmation. Answering `c` walks each setting. Scope follows reality: root
 installs system-wide, anyone else installs for themselves.
 
-**Private keys are generated on the target and never transmitted.** Only public
-halves are sent for signing, which is what keeps the proxy out of the trust
-chain for your *sessions* afterwards. Installation is a moment you trust the
-proxy, since it serves the binary — and, being honest, so is **every update**,
-which re-fetches the installer and runs it as root. That trust is not bounded to
-install day; it is re-extended each time you update. See [Update trust](#update-trust).
+**Private keys are generated on the target and never transmitted.** The
+initial installer and binary come from the proxy. On first enrolment, the
+proxy supplies the login keys that become the target's `agent_authorized_keys`.
 
-The script and a manifest of what it installed are saved beside the agent:
+The POSIX script and a manifest of what it installed are saved beside the agent:
 
 ```bash
-sh /var/lib/multissh-agent/manage.sh --update      # binary only; keys untouched
-sh /var/lib/multissh-agent/manage.sh --rollback    # back to the previous binary
+sh /var/lib/multissh-agent/manage.sh --update      # restart and check the configured signed channel
+sh /var/lib/multissh-agent/manage.sh --rollback    # explicitly restore the previous binary
 sh /var/lib/multissh-agent/manage.sh --uninstall
 ```
 
-**These are safe to run over the tunnel itself**, which matters because for a
-machine behind NAT that is the only way to reach it. On Windows the restart is
-handed to Task Scheduler as a one-shot task rather than performed in place: the
-session is hosted by the process being restarted, so stopping it would kill the
-update halfway through. The agent returns a few seconds after the command
-finishes. See
-[Updating agents](#updating-agents) for why that took some doing.
+These commands can run over the tunnel. Restarting closes the current session.
 
-Piped from curl, options go after `--`:
-`curl -fsSL … | sudo sh -s -- --uninstall`. Unattended installs read
-`MULTISSH_PASSWORD` and friends, and the script detects the absence of a
-terminal rather than hanging on a prompt.
+Piped from curl, installer options go after `--`:
+
+```bash
+curl -fsSL https://multissh.example.com/install.sh | sudo sh -s -- --update-channel=beta
+```
+
+Unattended installs read `MULTISSH_PASSWORD` and the other settings listed
+by `install.sh --help`.
+
+### Update trust
+
+**Signed self-updates on Linux and macOS** trust only keys in the target's
+own `agent_authorized_keys`. The proxy stores and serves release files.
+A proxy compromise can hide or delay a release. Substituted files fail
+verification and older signed releases cannot lower the agent's version.
+
+**Workstation pushes on Linux and macOS** transfer the operator's binary
+and installer over the authenticated tunnel, encrypted to the target's host
+key. Use the workstation sweep once to migrate existing installations to
+the signed updater and replace older copies of `manage.sh`. Those older
+copies fetch and execute a script from the proxy.
+
+**Windows** still uses `manage.ps1 -Update`, which fetches and runs the
+installer from the proxy. This path trusts the proxy. Windows needs a
+signed update implementation that can replace the running executable, handle
+both the per-user scheduled task and machine-wide service, and recover if the
+candidate fails to register.
 
 ### Managing enrolment passwords
 
@@ -175,6 +165,53 @@ by hand on the box; `push.sh` only builds, copies and calls it.
 
 ## Updating agents
 
+### Publishing signed releases
+
+Run the release command on the workstation with a key present in the target's
+local `agent_authorized_keys`. Pass a private key path or the public key path
+of a key available through `ssh-agent`.
+
+For a security key (`sk-*`), the agent requires the signature to attest user
+presence, typically a touch. Add `no-touch-required` to the key's line in
+`agent_authorized_keys` to allow a signature without user presence. Add
+`verify-required` to require user verification, such as a PIN, even if
+`no-touch-required` is also set. If the same key appears on multiple lines,
+the agent uses the first matching line's options for release verification.
+
+```bash
+sh deploy/release.sh beta 101 ~/.ssh/release-key proxy-admin
+sh deploy/release.sh stable 101 ~/.ssh/release-key proxy-admin --promote
+```
+
+Use a single increasing sequence of positive integers across both channels.
+The command builds the four Linux and macOS binaries and keeps them locally
+in `dist/signed-builds/<version>`. Promotion signs the same binaries'
+manifests for stable. Keep the local builds for promotion and retries. Give
+any changed binary a new version.
+
+The script signs each manifest with `ssh-keygen -Y sign -n multissh-release`
+on the workstation. It uploads the manifest, detached signature and binary
+over SSH. The SSH account needs write access to the proxy's distribution
+directory, normally `/var/lib/multissh/dist`. Set `MULTISSH_RELEASE_DIST`
+if the proxy uses another path. Publish to each proxy that should offer the
+release. The proxy serves the files immediately without reload. It retains
+digest-addressed artifacts so agents already downloading can finish.
+
+The agent checks after each successful registration and on a jittered timer
+every five to seven hours. Stable is the default. Beta checks the beta channel
+only. Switching a beta node to stable takes effect when stable has a higher
+version than that node's local floor.
+
+During a trial, existing sessions close and the candidate has three minutes to
+register. If startup or registration fails, the supervisor starts the
+previous binary again. The installed executable changes only after the
+candidate registers. The adjacent `multissh-agent.release-floor` file
+records versions already tried, including failures. Keep that file across
+restarts and operator rollbacks. Publish fixes with a higher version.
+
+### Workstation sweep
+
+
 ```bash
 sh deploy/update-agents.sh multissh          # every target reported OUTDATED
 sh deploy/update-agents.sh multissh laptop   # just this one
@@ -195,8 +232,8 @@ non-zero. The command sent depends on the target's platform, which the agent
 reports: a POSIX snippet pasted into PowerShell is not a graceful failure, it
 is a page of parser errors and no update.
 
-Targets are updated **one at a time**, waiting for each to come back before
-touching the next, and stopping at the first failure. That ordering is the
+The sweep updates targets **one at a time**, waiting for each to come back
+before touching the next. Use `--stop` to halt at the first failure. That ordering is the
 point: an update that goes wrong on a rescue tool takes away the very thing you
 would use to fix it, so the blast radius of a bad build has to be one machine.
 

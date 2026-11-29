@@ -102,26 +102,43 @@ func LoadOrCreateHostKey(path string) (ssh.Signer, error) {
 // LoadAuthorizedKeys returns the set of accepted public keys, indexed by their
 // wire encoding. Blank lines and comments are skipped.
 func LoadAuthorizedKeys(path string) (map[string]bool, error) {
+	keys, err := LoadAuthorizedKeyOptions(path)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(keys))
+	for key := range keys {
+		set[key] = true
+	}
+	return set, nil
+}
+
+// LoadAuthorizedKeyOptions indexes public keys by their wire encoding and
+// retains the options from the first valid entry for each key.
+func LoadAuthorizedKeyOptions(path string) (map[string][]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
-	set := make(map[string]bool)
+	keys := make(map[string][]string)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		pk, _, options, _, err := ssh.ParseAuthorizedKey([]byte(line))
 		if err != nil {
 			continue
 		}
-		set[string(pk.Marshal())] = true
+		key := string(pk.Marshal())
+		if _, exists := keys[key]; !exists {
+			keys[key] = options
+		}
 	}
-	return set, sc.Err()
+	return keys, sc.Err()
 }
 
 type chanAddr string
