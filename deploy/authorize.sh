@@ -174,10 +174,17 @@ echo written'
 identity() { awk 'NF && $1 !~ /^#/ { print $1" "$2 }'; }
 
 # line_for prints the full authorized_keys line for one "type blob" identity,
-# preferring the KEYSFILE's copy (with its comment) over the target's.
+# preferring the KEYSFILE's copy (with its comment) over the target's. The
+# lookup fails when the file has no such key, so a key that is only on the
+# target -- one whose removal was declined -- falls through to the target's
+# copy. It used to exit 0 regardless, render nothing for that key and push a
+# set without it. A key in neither file is an error, and the caller refuses.
+line_in() { # line_in IDENTITY FILE
+    awk -v id="$1" 'NF && $1 !~ /^#/ && ($1" "$2)==id { print; found = 1; exit }
+        END { exit !found }' "$2"
+}
 line_for() { # line_for IDENTITY CURRENTFILE
-    awk -v id="$1" 'NF && $1 !~ /^#/ && ($1" "$2)==id { print; exit }' "$KEYSFILE" && return 0
-    awk -v id="$1" 'NF && $1 !~ /^#/ && ($1" "$2)==id { print; exit }' "$2"
+    line_in "$1" "$KEYSFILE" || line_in "$1" "$2"
 }
 
 # fingerprint renders one "type blob" line the way ssh-keygen does, for display.
@@ -290,8 +297,15 @@ for line in $ALL_TARGETS; do
     : > "$WORK/render"
     sort -u "$WORK/keep" | while IFS= read -r id; do
         [ -n "$id" ] || continue
-        line_for "$id" "$WORK/current"
+        line_for "$id" "$WORK/current" || true
     done | awk '!seen[$1" "$2]++' > "$WORK/render"
+
+    # Every approved identity must come out as a line: one that went missing
+    # would be dropped from the target without anyone having approved that.
+    if [ "$(identity < "$WORK/render" | sort -u)" != "$(sort -u "$WORK/keep")" ]; then
+        echo "    could not render every kept key; refusing to push a set that drops one" >&2
+        FAILED="$FAILED $name"; continue
+    fi
 
     if [ ! -s "$WORK/render" ]; then
         echo "    every key was removed; refusing to push an empty set (would lock everyone out)" >&2
