@@ -315,7 +315,9 @@ $ ssh homeserver
 `find` shows only the matches (friendly and canonical names, ignoring case),
 each with the command to reach it, and exits 1 when nothing matches. `config`
 prints Host blocks: one for the proxy, called `multissh`, and one per target
-jumping through it, under its friendly and canonical names. Machines that are
+jumping through it, under its friendly and canonical names. Both aliases
+connect to the canonical name, so the block keeps reaching the same machine
+even if the friendly name is later granted to another one. Machines that are
 remembered but not connected are included under their canonical name. Both
 mark each machine with its origin (a line in `find`, a comment in `config`)
 and list offline-signed machines first.
