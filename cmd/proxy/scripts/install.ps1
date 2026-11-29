@@ -248,7 +248,8 @@ function Start-Agent($argline) {
 # like a crash, which is precisely what killing it is.
 function Try-ScheduleRestart {
     try {
-        $inner = "& ([scriptblock]::Create((Get-Content '$StateDir\manage.ps1' -Raw))) -StartOnly"
+        $manage = (Join-Path $StateDir 'manage.ps1').Replace("'", "''")
+        $inner = "& ([scriptblock]::Create((Get-Content -LiteralPath '$manage' -Raw))) -StartOnly -Scope $Scope"
         $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
 
         $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
@@ -273,7 +274,7 @@ function Try-ScheduleRestart {
     }
 }
 
-function Restart-Agent($argline) {
+function Restart-Agent($argline, $running) {
     if (Try-ScheduleRestart) {
         Write-Host "the agent will restart in a few seconds"
         return
@@ -282,7 +283,6 @@ function Restart-Agent($argline) {
     Write-Host "could not schedule a restart from inside this session; ending the"
     Write-Host "agent instead and letting its supervisor bring it back."
 
-    $running = @(Find-AgentProcesses $Binary)
     if ($running.Count -eq 0) {
         # Nothing to end. Starting it here is safe precisely because there is
         # no session of its own to lose.
@@ -547,13 +547,40 @@ if ($Uninstall) {
 if ($Rollback) {
     $m = Get-Manifest
     if (-not $m) { Die "nothing installed here (no $Manifest)" }
-    if (-not (Test-Path "$Binary.prev")) { Die "no previous binary saved at $Binary.prev" }
-    Copy-Item -Force "$Binary.prev" "$Binary.rollback"
-    Move-Item -Force "$Binary.rollback" $Binary
-    # The recorded bootstrap build no longer describes what is on disk.
-    $m.version = 'rolled-back'
-    $m | ConvertTo-Json | Set-Content $Manifest
-    Restart-Agent $m.args
+    # Use the same byte-range lock as the signed updater so it cannot promote
+    # a release while the rollback is changing the executable.
+    $lock = [IO.File]::Open("$Binary.update-lock", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    $id = [Guid]::NewGuid().ToString('N')
+    $staged = "$Binary.rollback.$id"
+    $parked = "$Binary.prev.$id"
+    try {
+        $lock.Lock(0, 1)
+        if (-not (Test-Path -LiteralPath "$Binary.prev" -PathType Leaf)) { throw "no previous binary saved at $Binary.prev" }
+        Copy-Item -LiteralPath "$Binary.prev" -Destination $staged
+        # A mapped image can be renamed. Capture its processes first so
+        # the restart fallback can still stop them after the rename.
+        $running = @(Find-AgentProcesses $Binary)
+        $hadBinary = Test-Path -LiteralPath $Binary
+        if ($hadBinary) { [IO.File]::Move($Binary, $parked) }
+        try {
+            [IO.File]::Move($staged, $Binary)
+        } catch {
+            if ($hadBinary) {
+                try { [IO.File]::Move($parked, $Binary) }
+                catch { throw "rollback could not restore the original executable from $parked`: $_" }
+            }
+            throw
+        }
+        # The parked file may still be mapped. A later install can clean it up.
+        Remove-Item -LiteralPath $parked -Force -ErrorAction SilentlyContinue
+        # The recorded bootstrap build no longer describes what is on disk.
+        $m.version = 'rolled-back'
+        $m | ConvertTo-Json | Set-Content -LiteralPath $Manifest
+    } finally {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        $lock.Dispose()
+    }
+    Restart-Agent $m.args $running
     Write-Host 'rolled back to the previous binary; run -Update to go forward again'
     exit 0
 }
