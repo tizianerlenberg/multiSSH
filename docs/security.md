@@ -334,6 +334,9 @@ The routing and identity boundaries:
   listed as origin not recorded rather than as offline-signed; a malformed
   origin cannot reach the generated config, and the deploy scripts still parse
   the grouped listing
+- `/enroll` accepts an omitted platform or one of the supported build
+  platforms. An unsupported platform gets HTTP 400, and successful
+  enrolment logs quote the platform
 - with `-disable-enrol`, `/enroll` answers 403 without a password check, and
   neither its answer nor the page at `/` mentions a password; the installer
   refuses a fresh install before asking for anything
