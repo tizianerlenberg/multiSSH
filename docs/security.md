@@ -376,7 +376,8 @@ first of them:
   `-identity` flags stops with the same advice
 - release verification accepts OpenSSH signatures, including both security-key
   formats, and rejects altered manifests or signatures, other namespaces,
-  unknown keys, ineligible versions or platforms, and binary hash mismatches
+  unknown keys, ineligible versions or platforms, and binary hash mismatches.
+  A signing key removed during the binary download cannot start a trial
 - an authorized_keys line with an option that is not implemented makes the
   key unusable for login on the proxy and on the agent, with a log line naming
   the option; release keys keep `no-touch-required` and `verify-required` and

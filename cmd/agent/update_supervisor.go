@@ -215,6 +215,11 @@ func (u updater) check(ctx context.Context, old *updateWorker, target string) (*
 	if err := ctx.Err(); err != nil {
 		return old, err
 	}
+	// The signing key or its options may have changed during the download.
+	// Recheck the exact manifest and signature before recording the trial.
+	if err := manifest.verify(u.keys); err != nil {
+		return old, fmt.Errorf("rechecking release signature before trial: %w", err)
+	}
 	// A failed or interrupted trial consumes its version. A corrected
 	// release needs a new number, and replay cannot trigger a restart loop.
 	if err := sshx.WriteFileAtomic(floorPath, []byte(strconv.FormatUint(manifest.Version, 10)+"\n"), 0o600); err != nil {

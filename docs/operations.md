@@ -73,7 +73,10 @@ by `install.sh --help`.
 ### Update trust
 
 **Signed self-updates on Linux, macOS and Windows** trust only keys in the target's
-own `agent_authorized_keys`. The proxy stores and serves release files.
+own `agent_authorized_keys`. The agent verifies the signature before downloading
+the binary, then checks it again under the update lock against the current
+keys and their options before recording or starting a trial. The proxy stores
+and serves release files.
 A proxy compromise can hide or delay a release. Substituted files fail
 verification and older signed releases cannot lower the agent's version.
 
