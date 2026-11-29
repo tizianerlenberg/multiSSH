@@ -238,6 +238,9 @@ manifest with its own `agent_authorized_keys` and keeps the previous binary
 if the candidate fails to register. See [updating agents](docs/operations.md#updating-agents)
 for publishing, update settings and how to migrate older installations.
 
+On NixOS, the flake in this repository provides both programs as packages and
+as modules, with self-update off; see [NixOS](docs/operations.md#nixos).
+
 ### Connecting
 
 ```bash
@@ -354,7 +357,7 @@ The detail lives in `docs/`, so this page stays an overview:
 | | |
 |---|---|
 | [docs/security.md](docs/security.md) | Trust model, what is verified by test and what is only checked by hand, revoking and retiring machines, and the **known gaps** |
-| [docs/operations.md](docs/operations.md) | Installing targets, deploying the proxy, updating agents, changing who can log in, standbys, running behind a reverse proxy |
+| [docs/operations.md](docs/operations.md) | Installing targets, deploying the proxy, updating agents, NixOS (flake, modules, `stable` and `main`), changing who can log in, standbys, running behind a reverse proxy |
 | [docs/windows.md](docs/windows.md) | What an install gives you on Windows, and how the two scopes differ |
 | [docs/development.md](docs/development.md) | Building, the checks CI runs, protocol versioning |
 | [docs/design-notes.md](docs/design-notes.md) | Why a few things are shaped the way they are |

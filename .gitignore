@@ -21,3 +21,6 @@ run/
 /revoked_keys
 /friendly_labels
 /last_seen
+# nix build
+/result
+/result-*

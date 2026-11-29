@@ -1,7 +1,7 @@
 # Operations
 
-Installing targets, deploying and updating the proxy, managing who can log
-in, and running behind a reverse proxy. See the [README](../README.md) for
+Installing targets, deploying and updating the proxy, NixOS, managing who
+can log in, and running behind a reverse proxy. See the [README](../README.md) for
 the overview.
 
 ---
@@ -34,8 +34,8 @@ to `install.sh`. On an existing Linux or macOS install, edit the systemd unit
 or launchd plist to pass `-update-channel=beta` or `-self-update=false` and
 restart the agent. On Windows, set the same startup flags in the `args` field
 of `manifest.json` in the state directory and apply them with the local
-`manage.ps1 -StartOnly` from a Windows session outside the tunnel. Systems
-managed by Nix should set `-self-update=false`.
+`manage.ps1 -StartOnly` from a Windows session outside the tunnel. On NixOS use
+the module instead, which turns self-update off (see [NixOS](#nixos)).
 
 It asks two things — the machine's name, defaulting to `ms-` and the hostname
 (so it never shadows the machine's ordinary ssh name), and the
@@ -273,6 +273,176 @@ them. The agent hashes **its own executable** at startup and reports that, so
 what you see is the binary a machine is really running rather than what someone
 recorded at install time — the two drift apart the moment an update half
 finishes.
+
+## NixOS
+
+The repository is a flake. It provides `packages.<system>.agent` and
+`packages.<system>.proxy`, and two NixOS modules that declare everything the
+installers would otherwise write: `nixosModules.agent`
+(`services.multissh-agent`) and `nixosModules.proxy`
+(`services.multissh-proxy`). Every option is documented in
+[`nix/agent.nix`](../nix/agent.nix) and [`nix/proxy.nix`](../nix/proxy.nix).
+
+### Following `stable` or `main`
+
+Machines take the flake as an input and follow a branch rather than a pinned
+release:
+
+```nix
+inputs.multissh.url = "github:tizianerlenberg/multiSSH/stable";   # normal machines
+inputs.multissh.url = "github:tizianerlenberg/multiSSH/main";     # a beta machine
+inputs.multissh.inputs.nixpkgs.follows = "nixpkgs";
+```
+
+`flake.lock` still pins a commit. A machine moves to the branch's newest
+commit when its rebuild re-resolves the input: `nix flake update multissh` in
+the config repository, or `--override-input multissh github:…/stable` on a
+scheduled rebuild, which needs no change to the lock file at all. With `follows`, the consumer's
+nixpkgs must provide the Go release `go.mod` names or a newer one.
+
+**Promoting to stable is a fast-forward** of `stable` to a commit already on
+`main`, after it has run on the beta machines:
+
+```bash
+git fetch origin
+git merge-base --is-ancestor origin/stable <commit> && git push origin <commit>:refs/heads/stable
+```
+
+Never force-push `stable` and never commit to it directly: every machine on it
+rebuilds from whatever it points at. `git push` without `--force` refuses
+anything that is not a fast-forward, so `stable` only ever moves to commits
+`main` already had. The `stable` branch does not exist until the first
+promotion creates it (the same push, without the `merge-base` check); that
+push is what starts the rollout.
+
+### Secrets stay out of the store
+
+Everything in the Nix store is world-readable, and a store path ends up in
+binary caches and closures copied to other machines. Private keys are
+therefore given as **path strings** to a file outside the store, such as a
+sops-nix secret:
+
+```nix
+hostKeyFile = config.sops.secrets.multissh-agent-host-key.path;   # right: a string
+hostKeyFile = "/run/secrets/multissh-agent-host-key";              # right
+hostKeyFile = ./agent_host_key;                                    # WRONG: copied into the store
+```
+
+The options holding private keys (`services.multissh-agent.hostKeyFile`,
+`services.multissh-proxy.hostKeyFile` and `.caKeyFile`) are typed as strings,
+so a path literal is a type error, and evaluation fails if the string points
+into the store. The secret must be readable by the account the service runs
+as (`root` for the agent by default, `multissh` for the proxy).
+
+Certificates, the authority's public key and authorized keys are public and
+go into the store as ordinary text.
+
+### An agent
+
+Enrol a Nix machine offline, once: generate its host key on the workstation,
+store it as a secret, and certify the public half where the CA key is
+(see [Two trust classes](security.md#two-trust-classes)):
+
+```bash
+ssh-keygen -t ed25519 -N '' -C '' -f agent_host_key   # private half -> sops, then delete it here
+multissh-proxy -ca-key /var/lib/multissh/proxy_ca_key -sign agent_host_key.pub -sign-label laptop
+```
+
+The certificate does not expire by default and lives in the config repository
+next to the machine's configuration.
+
+```nix
+{ config, inputs, ... }:
+{
+  imports = [ inputs.multissh.nixosModules.agent ];
+
+  sops.secrets.multissh-agent-host-key = { };   # owned by root
+
+  services.multissh-agent = {
+    enable = true;
+    proxies = [ "wss://multissh.example.com/agent" "wss://backup.example.net/agent" ];
+    caPublicKey = "ssh-ed25519 AAAA...";                       # multissh-proxy -show-ca
+    certificate = builtins.readFile ./agent_host_key-cert.pub;
+    hostKeyFile = config.sops.secrets.multissh-agent-host-key.path;
+    authorizedKeys = [ "ssh-ed25519 AAAA... you" ];
+    allowTcpForwarding = true;
+  };
+}
+```
+
+What differs from an installed agent:
+
+- **Self-update is always off** (`-self-update=false`). The store is
+  read-only and Nix owns the binary; a new agent arrives with the next
+  rebuild. Signed releases, `manage.sh` and `deploy/update-agents.sh` do not
+  apply.
+- **`authorizedKeys` is the login set.** `deploy/authorize.sh` cannot write
+  to it; change it in the configuration.
+- The agent runs as **root** by default, as the installer's system-wide
+  install does: it is the way in when sshd is broken. Sessions get the
+  system's `PATH` (setuid wrappers such as `sudo` first) and
+  `/run/current-system/sw/bin/bash` as `SHELL`. `user` runs it as another
+  account, created as a system user, and `sandbox = true` adds systemd
+  sandboxing, which sessions inherit, so they can then look but not repair.
+- A changed agent is restarted, which closes open sessions. `nixos-rebuild`
+  runs the switch in a unit of its own, so a rebuild started over the agent
+  still completes. Background jobs survive the restart (`KillMode=process`,
+  as for sshd).
+- `ssh proxy` marks a Nix-built agent `OUTDATED` whenever the proxy also
+  serves agent builds: the build is identified by the hash of the executable,
+  and a Nix build is never byte-identical to the one in the proxy's `dist`.
+
+### The proxy
+
+```nix
+{ config, inputs, ... }:
+{
+  imports = [ inputs.multissh.nixosModules.proxy ];
+
+  sops.secrets.multissh-ca-key.owner = "multissh";
+  sops.secrets.multissh-proxy-host-key.owner = "multissh";
+
+  services.multissh-proxy = {
+    enable = true;
+    userAddr = ":2022";
+    agentAddr = "127.0.0.1:8080";
+    publicUrl = "https://multissh.example.com";
+    sshHost = "multissh.example.com -p 2022";
+    caKeyFile = config.sops.secrets.multissh-ca-key.path;
+    hostKeyFile = config.sops.secrets.multissh-proxy-host-key.path;
+    authorizedKeys = [ "ssh-ed25519 AAAA... you" ];
+    revokedKeys = [ "SHA256:... laptop, stolen 2026-11-01" ];
+    enrol.enable = false;
+  };
+  networking.firewall.allowedTCPPorts = [ 2022 ];
+}
+```
+
+The flags of the hand-edited unit are options; one left unset (`null`) is
+not passed, so the proxy's own default applies. State lives in
+`/var/lib/multissh` as with `install-proxy.sh`, so an existing proxy keeps its
+ledger, passwords and `dist` when it moves to the module. The unit runs as
+the `multissh` system user under systemd's sandboxing, with
+`CAP_NET_BIND_SERVICE` so a port below 1024 works.
+
+- **`authorizedKeys`** and **`revokedKeys`**, when set, replace the files in
+  the state directory. They are copied to `/var/lib/multissh/declared/` on
+  start and on reload, and a change to either makes `nixos-rebuild` reload
+  the proxy rather than restart it, so no agent loses its connection. Left
+  unset, the proxy reads `users_authorized_keys` and `revoked_keys` in the
+  state directory as before, managed by hand and with `-revoke`.
+- With `revokedKeys` declared, it is the only revocation list:
+  `multissh-proxy -revoke` on the machine writes to a file the proxy no
+  longer reads. Revoke in the configuration. A declared list is backed up
+  with it, which the [revocation](security.md#revoking-a-machine) file needs.
+  When moving an existing proxy to a declared list, copy every entry of
+  `multissh-proxy -list-revoked` into it first: entries left behind are no
+  longer barred.
+- **`enrol.enable = false`** is `-disable-enrol`. Enrolment passwords stay
+  mutable state in `enrol_passwords.json`, managed with `-add-password` as
+  above; the module puts `multissh-proxy` on the system path for that.
+- A standby sets `caPublicKey` and `hostCertificate` instead of `caKeyFile`.
+- `dist` stays a mutable directory, since `deploy/release.sh` uploads into it.
 
 ## Migrating to host key authentication (protocol v2)
 
