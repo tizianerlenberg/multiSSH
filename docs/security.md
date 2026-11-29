@@ -39,6 +39,21 @@ at the next update. That is inherent to a reverse jump host — the thing that
 serves the binary is trusted for it — and the way to bound it is documented
 below rather than claimed away here.
 
+### TCP forwarding
+
+An SSH client authenticated by the agent's `agent_authorized_keys` can ask
+the embedded server to connect to any TCP destination reachable from the
+target. That includes loopback services and private networks accessible to
+the target. The same authorized keys already grant shell and command execution
+with the agent's OS privileges. Disabling the built-in forwarding channel
+still leaves that access in place.
+
+Forwarding defaults to on. Configure `-allow-tcp-forwarding=false` to disable
+it per agent. The agent logs the SHA256 fingerprint of the authenticated user
+key and the requested destination. The request travels inside the encrypted
+client-to-agent session. The proxy continues to route only to registered
+agents by label. The agent refuses remote forwarding (`ssh -R`).
+
 ### Two names per target
 
 ```
@@ -176,10 +191,15 @@ follows — read the boundary between them, because the difference is the point.
 
 The routing and identity boundaries:
 
-- **`ssh -L` reaches nothing** — routing is a map lookup, so the client-supplied
-  host is never dialled and the client-supplied port is ignored. This matters:
+- **`ssh -L` to the proxy reaches only registered agents** — routing is a map
+  lookup, so the client-supplied host is never dialled and the client-supplied
+  port is ignored. This matters:
   `-L` and `-J` are byte-identical on the wire, so that lookup *is* the
   security boundary, not merely routing
+- an authenticated agent connection forwards TCP in both directions and logs
+  the user key fingerprint and escaped destination; an unauthorized key
+  cannot open an agent connection, and disabling forwarding rejects the
+  channel with `administratively prohibited`
 - an unregistered label is rejected; subsystems on the proxy are refused, and an
   `exec` runs nothing: `find` and `config` only format the listing, anything
   else gets usage and a non-zero status

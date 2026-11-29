@@ -62,16 +62,17 @@ type ptyProcess interface {
 
 func main() {
 	var (
-		proxyAddr = flag.String("proxy", "", "proxy websocket URL, e.g. wss://multissh.example.com/agent")
-		identity  = flag.String("identity", "agent_identity", "key identifying this agent to the proxy")
-		hostKey   = flag.String("host-key", "agent_host_key", "host key of the embedded ssh server")
-		authKeys  = flag.String("authorized-keys", "agent_authorized_keys", "keys allowed to log in here")
-		proxyHost = flag.String("proxy-host", "", "override the HTTP Host header for ws/wss (use when DNS is unavailable)")
-		idCert    = flag.String("identity-cert", "agent_identity-cert.pub", "certificate naming this machine, issued by the proxy")
-		caFile    = flag.String("ca", "proxy_ca.pub", "the proxy's certificate authority, pinned")
-		showKeys  = flag.Bool("show-keys", false, "create the keys if absent, print their public halves, and exit")
-		logFile   = flag.String("log", "", "append logs to this file instead of stderr")
-		hsTimeout = flag.Duration("handshake-timeout", embeddedHandshakeTimeout, "how long a tunnel may stay silent before the embedded server closes it")
+		proxyAddr          = flag.String("proxy", "", "proxy websocket URL, e.g. wss://multissh.example.com/agent")
+		identity           = flag.String("identity", "agent_identity", "key identifying this agent to the proxy")
+		hostKey            = flag.String("host-key", "agent_host_key", "host key of the embedded ssh server")
+		authKeys           = flag.String("authorized-keys", "agent_authorized_keys", "keys allowed to log in here")
+		proxyHost          = flag.String("proxy-host", "", "override the HTTP Host header for ws/wss (use when DNS is unavailable)")
+		idCert             = flag.String("identity-cert", "agent_identity-cert.pub", "certificate naming this machine, issued by the proxy")
+		caFile             = flag.String("ca", "proxy_ca.pub", "the proxy's certificate authority, pinned")
+		showKeys           = flag.Bool("show-keys", false, "create the keys if absent, print their public halves, and exit")
+		logFile            = flag.String("log", "", "append logs to this file instead of stderr")
+		hsTimeout          = flag.Duration("handshake-timeout", embeddedHandshakeTimeout, "how long a tunnel may stay silent before the embedded server closes it")
+		allowTCPForwarding = flag.Bool("allow-tcp-forwarding", true, "allow authenticated users to forward TCP connections from this agent")
 	)
 	flag.Parse()
 	embeddedHandshakeTimeout = *hsTimeout
@@ -183,7 +184,7 @@ func main() {
 			wg.Add(1)
 			go func(target string) {
 				defer wg.Done()
-				maintain(target, *proxyHost, clientCfg, hostSigner, *authKeys)
+				maintain(target, *proxyHost, clientCfg, hostSigner, *authKeys, *allowTCPForwarding)
 			}(p)
 		}
 		wg.Wait()
@@ -220,11 +221,11 @@ var ownBuildID = sync.OnceValue(func() string {
 // maintain keeps one proxy registration alive forever. The agent is the side
 // that must survive NAT timeouts, laptop sleep and the proxy restarting, so
 // this never gives up.
-func maintain(target, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string) {
+func maintain(target, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string, allowTCPForwarding bool) {
 	backoff := minBackoff
 	for {
 		started := time.Now()
-		err := session(target, wsHost, cfg, hostSigner, authKeys)
+		err := session(target, wsHost, cfg, hostSigner, authKeys, allowTCPForwarding)
 		log.Printf("[%s] disconnected: %v", target, err)
 
 		// A session that stayed up proves this proxy is reachable, so start
@@ -306,7 +307,7 @@ func canonicalAddr(target string) string {
 }
 
 // session holds one registration open until the connection dies.
-func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string) error {
+func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, authKeys string, allowTCPForwarding bool) error {
 	raw, err := dialProxy(addr, wsHost, cfg.Timeout)
 	if err != nil {
 		return err
@@ -365,7 +366,7 @@ func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, 
 				continue
 			}
 			go ssh.DiscardRequests(chReqs)
-			go serveEmbedded(ch, hostSigner, authKeys, int(req.Version))
+			go serveEmbedded(ch, hostSigner, authKeys, int(req.Version), allowTCPForwarding)
 		}
 	}()
 
@@ -374,7 +375,7 @@ func session(addr, wsHost string, cfg *ssh.ClientConfig, hostSigner ssh.Signer, 
 
 // serveEmbedded runs a complete SSH server across one tunnel channel. The
 // client's handshake terminates here, so the proxy sees only ciphertext.
-func serveEmbedded(ch ssh.Channel, hostSigner ssh.Signer, authKeys string, tunnelVersion int) {
+func serveEmbedded(ch ssh.Channel, hostSigner ssh.Signer, authKeys string, tunnelVersion int, allowTCPForwarding bool) {
 	if tunnelVersion > sshx.ProtocolVersion {
 		log.Printf("tunnel opened at protocol %s, above this agent's %s; serving it anyway",
 			sshx.DescribeProtocol(tunnelVersion), sshx.DescribeProtocol(sshx.ProtocolVersion))
@@ -391,7 +392,9 @@ func serveEmbedded(ch ssh.Channel, hostSigner ssh.Signer, authKeys string, tunne
 			if !allowed[string(key.Marshal())] {
 				return nil, fmt.Errorf("key not authorized")
 			}
-			return nil, nil
+			return &ssh.Permissions{Extensions: map[string]string{
+				"key-fingerprint": ssh.FingerprintSHA256(key),
+			}}, nil
 		},
 	}
 	cfg.AddHostKey(hostSigner)
@@ -435,13 +438,18 @@ func serveEmbedded(ch ssh.Channel, hostSigner ssh.Signer, authKeys string, tunne
 	defer conn.Close()
 	log.Printf("embedded login as %q (%s)", conn.User(), conn.ClientVersion())
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go ssh.DiscardRequests(reqs)
 	for nc := range chans {
-		if nc.ChannelType() != "session" {
-			nc.Reject(ssh.UnknownChannelType, "only sessions are served")
-			continue
+		switch nc.ChannelType() {
+		case "session":
+			go serveSession(nc)
+		case "direct-tcpip":
+			go serveDirectTCPIP(ctx, nc, conn.Permissions.Extensions["key-fingerprint"], allowTCPForwarding)
+		default:
+			nc.Reject(ssh.UnknownChannelType, "unsupported channel type")
 		}
-		go serveSession(nc)
 	}
 	log.Printf("embedded session ended")
 }
