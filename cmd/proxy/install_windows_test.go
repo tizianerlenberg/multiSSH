@@ -30,6 +30,7 @@ func TestWindowsSystemInstallerState(t *testing.T) {
 		t.Fatal("installer scope section missing")
 	}
 	script := functions + `
+$SystemInstallDir = Join-Path $env:ProgramData 'programs\multiSSH'
 function Download-Binary { Die 'fixture reached download' }
 function Invoke-Agent($argstring) {
     if ($argstring -ne '-check-update') { Die 'unexpected agent invocation' }
@@ -42,7 +43,9 @@ function Invoke-Agent($argstring) {
 		t.Helper()
 		cmd := exec.Command("powershell.exe", append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
 			"-File", installer, "-Scope", "system", "-Name", "fixture", "-Password", "fixture", "-Yes"}, args...)...)
-		cmd.Env = append(os.Environ(), "ProgramData="+dir, "ProgramFiles="+programFiles)
+		// Windows PowerShell must resolve its own modules even when this test
+		// was launched by PowerShell 7, which uses a different module path.
+		cmd.Env = append(os.Environ(), "ProgramData="+dir, "PSModulePath=")
 		out, err := cmd.CombinedOutput()
 		if (err == nil) != success || !strings.Contains(string(out), want) {
 			t.Fatalf("%v: wanted %q (success %t), got %v\n%s", args, want, success, err, out)
