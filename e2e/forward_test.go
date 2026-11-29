@@ -85,19 +85,14 @@ func TestAgentForwardsTCP(t *testing.T) {
 	}))
 	requireChannelRejection(t, err, ssh.ConnectionFailed)
 
+	_, _, err = agent.OpenChannel("direct-tcpip", nil)
+	requireChannelRejection(t, err, ssh.ConnectionFailed)
+
 	fp := ssh.FingerprintSHA256(f.userKey.PublicKey())
+	f.requireForwardLog(fmt.Sprintf("open key=%s destination=%+q", fp, destination))
+	f.requireForwardLog(fmt.Sprintf("refused (bad request) key=%s destination=%+q", fp, net.JoinHostPort(badHost, "65536")))
+	f.requireForwardLog(fmt.Sprintf("refused (bad request) key=%s", fp))
 	logs := f.agentLog.String()
-	for _, dest := range []string{destination, net.JoinHostPort(badHost, "65536")} {
-		want := fmt.Sprintf("embedded TCP forward key=%s destination=%+q\n", fp, dest)
-		deadline := time.Now().Add(5 * time.Second)
-		for !strings.Contains(logs, want) && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-			logs = f.agentLog.String()
-		}
-		if !strings.Contains(logs, want) {
-			t.Errorf("agent log missing %q", want)
-		}
-	}
 	if strings.ContainsAny(logs, "\x1b\u202e") || strings.Contains(logs, "host.invalid\n") {
 		t.Error("agent log contains unescaped characters from the requested destination")
 	}
@@ -105,6 +100,19 @@ func TestAgentForwardsTCP(t *testing.T) {
 	if remote, err := agent.Listen("tcp", "127.0.0.1:0"); err == nil {
 		remote.Close()
 		t.Fatal("remote TCP forwarding was accepted")
+	}
+}
+
+func (f *fixture) requireForwardLog(outcome string) {
+	f.t.Helper()
+	want := "embedded TCP forward " + outcome + "\n"
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(f.agentLog.String(), want) {
+		if time.Now().After(deadline) {
+			f.t.Errorf("agent log missing %q", want)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -150,11 +158,14 @@ func TestAgentRejectsTCPForwarding(t *testing.T) {
 			}
 
 			listener := listenForForward(t)
-			forward, err := agent.Dial("tcp", listener.Addr().String())
+			destination := listener.Addr().String()
+			forward, err := agent.Dial("tcp", destination)
 			if err == nil {
 				forward.Close()
 			}
 			requireChannelRejection(t, err, ssh.Prohibited)
+			fp := ssh.FingerprintSHA256(f.userKey.PublicKey())
+			f.requireForwardLog(fmt.Sprintf("refused (disabled) key=%s destination=%+q", fp, destination))
 
 			listener.SetDeadline(time.Now().Add(100 * time.Millisecond))
 			peer, err := listener.AcceptTCP()

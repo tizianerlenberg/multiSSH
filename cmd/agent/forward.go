@@ -15,15 +15,24 @@ import (
 func serveDirectTCPIP(ctx context.Context, nc ssh.NewChannel, fingerprint string, allowed bool) {
 	var request sshx.DirectTCPIP
 	decodeErr := ssh.Unmarshal(nc.ExtraData(), &request)
-	destination := net.JoinHostPort(request.DestHost, strconv.FormatUint(uint64(request.DestPort), 10))
+	var destination string
 	if decodeErr == nil {
-		log.Printf("embedded TCP forward key=%s destination=%+q", fingerprint, destination)
+		destination = net.JoinHostPort(request.DestHost, strconv.FormatUint(uint64(request.DestPort), 10))
+	}
+	logOutcome := func(outcome string) {
+		if decodeErr != nil {
+			log.Printf("embedded TCP forward %s key=%s", outcome, fingerprint)
+			return
+		}
+		log.Printf("embedded TCP forward %s key=%s destination=%+q", outcome, fingerprint, destination)
 	}
 	if !allowed {
+		logOutcome("refused (disabled)")
 		nc.Reject(ssh.Prohibited, "TCP forwarding is disabled")
 		return
 	}
 	if decodeErr != nil || request.DestHost == "" || request.DestPort == 0 || request.DestPort > 65535 {
+		logOutcome("refused (bad request)")
 		nc.Reject(ssh.ConnectionFailed, "invalid TCP forwarding destination")
 		return
 	}
@@ -31,6 +40,7 @@ func serveDirectTCPIP(ctx context.Context, nc ssh.NewChannel, fingerprint string
 	dialer := net.Dialer{Timeout: 10 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", destination)
 	if err != nil {
+		logOutcome("dial failed")
 		nc.Reject(ssh.ConnectionFailed, "could not connect to TCP forwarding destination")
 		return
 	}
@@ -38,8 +48,10 @@ func serveDirectTCPIP(ctx context.Context, nc ssh.NewChannel, fingerprint string
 
 	ch, reqs, err := nc.Accept()
 	if err != nil {
+		logOutcome("accept failed")
 		return
 	}
+	logOutcome("open")
 	defer ch.Close()
 	go func() {
 		// Requests end on channel close, even if the TCP peer is still

@@ -49,8 +49,9 @@ with the agent's OS privileges. Disabling the built-in forwarding channel
 still leaves that access in place.
 
 Forwarding defaults to on. Configure `-allow-tcp-forwarding=false` to disable
-it per agent. The agent logs the SHA256 fingerprint of the authenticated user
-key and the requested destination. The request travels inside the encrypted
+it per agent. The agent logs each channel-open outcome with the SHA256
+fingerprint of the authenticated user key and the escaped destination when
+the request can be decoded. The request travels inside the encrypted
 client-to-agent session. The proxy continues to route only to registered
 agents by label. The agent refuses remote forwarding (`ssh -R`).
 
@@ -196,10 +197,11 @@ The routing and identity boundaries:
   port is ignored. This matters:
   `-L` and `-J` are byte-identical on the wire, so that lookup *is* the
   security boundary, not merely routing
-- an authenticated agent connection forwards TCP in both directions and logs
-  the user key fingerprint and escaped destination; an unauthorized key
-  cannot open an agent connection, and disabling forwarding rejects the
-  channel with `administratively prohibited`
+- an authenticated agent connection forwards TCP in both directions. Tests
+  check the logs for opened channels and disabled or invalid requests,
+  including the user key fingerprint and any escaped destination. An
+  unauthorized key cannot open an agent connection. Disabling forwarding
+  rejects the channel with `administratively prohibited`
 - an unregistered label is rejected; subsystems on the proxy are refused, and an
   `exec` runs nothing: `find` and `config` only format the listing, anything
   else gets usage and a non-zero status

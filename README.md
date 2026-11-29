@@ -314,10 +314,10 @@ ssh -N -J proxy -D 1080 relay
 Forwarding defaults to on. To disable it per agent, start the agent with
 `-allow-tcp-forwarding=false`. When enrolling, pass `--no-tcp-forwarding`
 to the Linux/macOS installer or `-NoTcpForwarding` to the Windows installer
-(run the saved script with that argument). The agent logs the authenticated key
-fingerprint and requested destination. Remote forwarding (`ssh -R`) is
-unsupported. See [TCP forwarding](docs/security.md#tcp-forwarding) for the
-access this grants.
+(run the saved script with that argument). The agent logs each forwarding
+outcome with the authenticated key fingerprint and any decoded destination.
+Remote forwarding (`ssh -R`) is unsupported. See
+[TCP forwarding](docs/security.md#tcp-forwarding) for the access this grants.
 
 ---
 
