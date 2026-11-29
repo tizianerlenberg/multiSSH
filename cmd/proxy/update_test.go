@@ -966,17 +966,15 @@ func TestMacInstallerHandlesBothDomainsAndSpaces(t *testing.T) {
 	}
 }
 
-// M7. ProgramData lets ordinary users create subdirectories, so a local user
-// could pre-create the system state directory and own it. An additive /grant
-// then leaves the creator's write access to a tree that runs as SYSTEM. The
-// lockdown must take ownership and *replace* the ACL, recursively, not add to
-// whatever was there.
+// M7. The new system state directory must be locked down before it gets any
+// files. Preserve ownership and ACL replacement checks for that directory.
 func TestPowerShellReplacesTheStateDirAcl(t *testing.T) {
 	script := powershellInstaller(t)
 	for _, want := range []string{
-		"takeown /F $StateDir", // seize ownership from any pre-creator
-		"/grant:r 'SYSTEM",     // replace, not add (/grant would be additive)
-		"/inheritance:r",       // drop inherited ACEs
+		"takeown /F $StateDir /A",
+		"icacls $StateDir /reset",
+		"/grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'",
+		"/inheritance:r",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("install.ps1 state-dir lockdown is missing %q", want)
@@ -984,7 +982,7 @@ func TestPowerShellReplacesTheStateDirAcl(t *testing.T) {
 	}
 	// The old additive form must be gone: a bare /grant (no :r) reintroduces
 	// the hole.
-	if strings.Contains(script, "/grant 'SYSTEM") {
+	if strings.Contains(script, "/grant ") {
 		t.Error("install.ps1 still uses an additive /grant; a pre-creator keeps write access")
 	}
 }

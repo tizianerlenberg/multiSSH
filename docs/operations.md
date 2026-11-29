@@ -43,6 +43,10 @@ enrollment password — shows every path it will touch, and takes one
 confirmation. Answering `c` walks each setting. Scope follows reality: root
 installs system-wide, anyone else installs for themselves.
 
+A fresh system install requires an unused state path. Review and move any
+leftover state without a manifest aside before retrying. If you customise a
+POSIX system state path, use a parent directory controlled by the administrator.
+
 **Private keys are generated on the target and never transmitted.** The
 initial installer and binary come from the proxy. On first enrolment, the
 proxy supplies the login keys that become the target's `agent_authorized_keys`.

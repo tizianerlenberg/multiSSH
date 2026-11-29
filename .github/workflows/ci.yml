@@ -49,6 +49,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test -v -run 'Test(WindowsRelease|ReplaceWindowsRelease)' ./cmd/agent
+      - run: go test -v -run '^TestWindowsSystemInstallerState$' ./cmd/proxy
 
   scripts:
     runs-on: ubuntu-latest
@@ -72,10 +73,7 @@ jobs:
           shellcheck --shell=sh --severity=warning \
             cmd/proxy/scripts/install.sh deploy/*.sh
 
-      # The PowerShell installer is exercised as far as a non-Windows runner
-      # allows: it parses, and the parts that do not touch Windows APIs are
-      # actually run. The rest -- scheduled tasks, icacls -- can only be
-      # covered by the structural assertions in cmd/proxy/update_test.go.
+      # Parse the installer here. The Windows job tests system state ACLs.
       - name: parse install.ps1
         shell: pwsh
         run: |

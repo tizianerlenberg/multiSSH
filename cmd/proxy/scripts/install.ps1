@@ -97,8 +97,44 @@ function Test-Admin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Assert-SystemStateItem($item) {
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Die "refusing linked system state: $($item.FullName)"
+    }
+    $acl = Get-Acl -LiteralPath $item.FullName
+    $sid = [Security.Principal.SecurityIdentifier]
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    if ($acl.GetOwner($sid).Value -notin $trusted) {
+        Die "refusing system state with an untrusted owner: $($item.FullName)"
+    }
+    foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted) {
+            Die "refusing system state with an untrusted ACL: $($item.FullName)"
+        }
+    }
+}
+
 function Get-Manifest {
-    if (Test-Path $Manifest) { return Get-Content $Manifest -Raw | ConvertFrom-Json }
+    if ($Scope -eq 'system') {
+        $state = Get-Item -LiteralPath $StateDir -Force -ErrorAction SilentlyContinue
+        if (-not $state) { return $null }
+        if (-not $state.PSIsContainer -or ($state.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            -not (Test-Path -LiteralPath $Manifest -PathType Leaf)) {
+            Die "refusing existing system state without an install manifest: $StateDir. Move the directory aside before a fresh install."
+        }
+        Assert-SystemStateItem $state
+        foreach ($item in Get-ChildItem -LiteralPath $StateDir -Force) {
+            Assert-SystemStateItem $item
+        }
+    }
+    if (Test-Path -LiteralPath $Manifest) {
+        $m = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
+        if ($Scope -eq 'system' -and ($m.scope -ne $Scope -or $m.state -ne $StateDir -or
+            $m.binary -ne $Binary -or -not $m.args)) {
+            Die "invalid system install manifest: $Manifest"
+        }
+        return $m
+    }
     return $null
 }
 
@@ -623,23 +659,26 @@ if (-not $Password) {
 }
 if (-not $Password) { Die 'a password is required' }
 
-New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 if ($Scope -eq 'system') {
-    # Keys and certificate are readable only by SYSTEM and Administrators.
-    #
-    # This must be a *replacement*, not an addition. ProgramData lets ordinary
-    # users create subdirectories, so a local user could pre-create this one and
-    # own it before the first install. New-Item -Force then adopts it, and a
-    # plain /grant leaves the creator's rights in place -- write access to a tree
-    # that runs as SYSTEM. So: take ownership, reset the ACL to discard any ACEs
-    # the creator added, then strip inheritance and grant only the two accounts
-    # -- all recursively (/T), in case files were pre-seeded too.
-    takeown /F $StateDir /A /R /D Y | Out-Null
-    icacls $StateDir /reset /T /C /Q | Out-Null
-    icacls $StateDir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' /T /C /Q | Out-Null
+    if (-not $existing) {
+        # New-Item without -Force fails if another process creates the path
+        # after Get-Manifest. Lock down the empty directory before writing keys.
+        New-Item -ItemType Directory -Path $StateDir | Out-Null
+        takeown /F $StateDir /A | Out-Null
+        if ($LASTEXITCODE -ne 0) { Die "could not take ownership of $StateDir" }
+        icacls $StateDir /reset /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) { Die "could not reset the ACL on $StateDir" }
+        icacls $StateDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) { Die "could not restrict the ACL on $StateDir" }
+        Assert-SystemStateItem (Get-Item -LiteralPath $StateDir -Force)
+        if (Get-ChildItem -LiteralPath $StateDir -Force) {
+            Die "refusing unexpected files in new system state: $StateDir. Move the directory aside before retrying."
+        }
+    }
+} else {
+    # LOCALAPPDATA is already private to the installing user.
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 }
-# A user install lives under LOCALAPPDATA, which is already private to you --
-# and a local administrator could read it either way, exactly as on Linux.
 
 Download-Binary
 

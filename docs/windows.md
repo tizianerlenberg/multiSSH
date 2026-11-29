@@ -44,6 +44,11 @@ for yourself *from* an elevated shell, say.
 | System service | `%ProgramFiles%\multiSSH` | `%ProgramData%\multiSSH` |
 | User task | `%LOCALAPPDATA%\multiSSH` | `%LOCALAPPDATA%\multiSSH\state` |
 
+A fresh system install requires an unused state path. If the installer finds
+an existing directory without a manifest, review it and move it aside before
+retrying. Updates and `-Reenroll` can reuse state from an installation whose
+manifest and files pass the ownership and access checks.
+
 See [Update trust](operations.md#update-trust) for signed update checks and
 migration from older management scripts.
 

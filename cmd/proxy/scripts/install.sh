@@ -200,6 +200,28 @@ set_launchd_paths() {
     fi
 }
 
+assert_system_state_owner() {
+    # -O (owned by the effective user) is available in the supported shells.
+    # shellcheck disable=SC3067
+    if [ -L "$1" ] || [ ! -O "$1" ]; then
+        die "refusing to read $1 as root: it is not owned by root or is a symlink"
+    fi
+    writable=$(find "$1" -prune \( -perm -020 -o -perm -002 \) -print) || die "could not check permissions on $1"
+    if [ -n "$writable" ]; then
+        die "refusing system state writable by other users: $1"
+    fi
+}
+
+VERIFIED_SYSTEM_STATE=
+if [ "$SCOPE" = system ] && { [ -e "$STATE" ] || [ -L "$STATE" ]; }; then
+    if [ ! -d "$STATE" ] || [ -L "$STATE" ] || [ ! -f "$MANIFEST" ]; then
+        die "refusing existing system state without a regular install directory and manifest: $STATE. Move it aside before a fresh install."
+    fi
+    assert_system_state_owner "$STATE"
+    assert_system_state_owner "$MANIFEST"
+    VERIFIED_SYSTEM_STATE=$STATE
+fi
+
 # An existing manifest is authoritative about where this machine put things,
 # which a freshly fetched script could not know if the paths were customised.
 #
@@ -516,8 +538,21 @@ fi
 ask_secret PASSWORD "enrollment password"
 [ -n "$PASSWORD" ] || die "a password is required"
 
-mkdir -p "$STATE"
-chmod 0700 "$STATE"
+if [ "$SCOPE" = system ]; then
+    if [ "$STATE" != "$VERIFIED_SYSTEM_STATE" ]; then
+        # mkdir on the final component must fail if it already exists.
+        mkdir -p "$(dirname -- "$STATE")"
+        (umask 077 && mkdir "$STATE") || die "refusing to use existing system state: $STATE"
+    else
+        for file in "$STATE"/* "$STATE"/.[!.]* "$STATE"/..?*; do
+            if [ -e "$file" ] || [ -L "$file" ]; then assert_system_state_owner "$file"; fi
+        done
+        chmod 0700 "$STATE"
+    fi
+else
+    mkdir -p "$STATE"
+    chmod 0700 "$STATE"
+fi
 download_binary
 
 # The private key is generated here and never leaves the machine; only the
