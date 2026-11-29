@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -344,7 +345,8 @@ func (e *enroller) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cert, err := sshx.SignCert(e.ca, identPub, ssh.UserCert, canonical,
-		[]string{canonical, name}, e.validity)
+		[]string{canonical, name}, e.validity,
+		map[string]string{sshx.ExtEnrolledBy: passwordOrigin(used)})
 	if err != nil {
 		http.Error(w, "signing failed", http.StatusInternalServerError)
 		return
@@ -366,6 +368,20 @@ func (e *enroller) handle(w http.ResponseWriter, r *http.Request) {
 		Canonical:   canonical,
 		Friendly:    name,
 	})
+}
+
+// enrolOffMessage is all a client learns when enrolment is switched off. It
+// names the way machines are added instead and says nothing about passwords,
+// so it does not invite guessing one.
+const enrolOffMessage = "enrolment is switched off on this proxy; machines are added by its operator with -sign\n"
+
+// enrolSwitchedOff answers /enroll under -disable-enrol: no body is read and
+// no password is checked. 403, not 404, so an installer that gets it can say
+// why rather than suggest a wrong address.
+func enrolSwitchedOff(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	io.WriteString(w, enrolOffMessage)
 }
 
 // reload re-reads the password file, leaving the current set in place if it

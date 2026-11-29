@@ -152,16 +152,19 @@ func (d *distributor) serveBinary(w http.ResponseWriter, r *http.Request) {
 
 // installScript renders the installer for this proxy: its address, its
 // authority, and the checksums of the builds it is currently serving.
-func installScript(d *distributor, caPub ssh.PublicKey, baseURL string, proxies []string) string {
-	return renderScript(installShTemplate, d, caPub, baseURL, proxies)
+//
+// enrol says whether /enroll is on. Off, the script still updates, rolls back
+// and uninstalls, but refuses a fresh install before asking for anything.
+func installScript(d *distributor, caPub ssh.PublicKey, baseURL string, proxies []string, enrol bool) string {
+	return renderScript(installShTemplate, d, caPub, baseURL, proxies, enrol)
 }
 
 // installPowerShell is the same for Windows.
-func installPowerShell(d *distributor, caPub ssh.PublicKey, baseURL string, proxies []string) string {
-	return renderScript(installPs1Template, d, caPub, baseURL, proxies)
+func installPowerShell(d *distributor, caPub ssh.PublicKey, baseURL string, proxies []string, enrol bool) string {
+	return renderScript(installPs1Template, d, caPub, baseURL, proxies, enrol)
 }
 
-func renderScript(tmpl string, d *distributor, caPub ssh.PublicKey, baseURL string, proxies []string) string {
+func renderScript(tmpl string, d *distributor, caPub ssh.PublicKey, baseURL string, proxies []string, enrol bool) string {
 	hashes, version := d.snapshot()
 
 	pairs := make([]string, 0, len(hashes))
@@ -169,6 +172,10 @@ func renderScript(tmpl string, d *distributor, caPub ssh.PublicKey, baseURL stri
 		pairs = append(pairs, platform+":"+sum)
 	}
 	sort.Strings(pairs)
+	enrolState := "on"
+	if !enrol {
+		enrolState = "off"
+	}
 
 	r := strings.NewReplacer(
 		"__BASE_URL__", baseURL,
@@ -176,6 +183,7 @@ func renderScript(tmpl string, d *distributor, caPub ssh.PublicKey, baseURL stri
 		"__CA__", strings.TrimSpace(string(ssh.MarshalAuthorizedKey(caPub))),
 		"__VERSION__", version,
 		"__HASHES__", strings.Join(pairs, " "),
+		"__ENROL__", enrolState,
 	)
 	return r.Replace(tmpl)
 }

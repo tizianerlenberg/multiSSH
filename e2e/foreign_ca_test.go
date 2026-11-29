@@ -58,7 +58,7 @@ func TestAgentWithAForeignCAIsRefused(t *testing.T) {
 	}
 
 	cert, err := sshx.SignCert(foreignCA, identity.PublicKey(), ssh.UserCert,
-		canonical, []string{canonical, "laptop"}, 0)
+		canonical, []string{canonical, "laptop"}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

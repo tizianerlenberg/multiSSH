@@ -339,7 +339,7 @@ func powershellInstaller(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return installPowerShell(newDistributor(dir), caPub,
-		"https://multissh.example.com", []string{"wss://multissh.example.com/agent"})
+		"https://multissh.example.com", []string{"wss://multissh.example.com/agent"}, true)
 }
 
 // Regression. PowerShell runs a function definition as a statement, so calling
@@ -626,7 +626,7 @@ func TestLandingPageOffersTheInstallCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	serveLanding(newDistributor(dir), "https://multissh.example.com/", "px.example.com -p 2022")(
+	serveLanding(newDistributor(dir), "https://multissh.example.com/", "px.example.com -p 2022", true)(
 		rec, httptest.NewRequest("GET", "/", nil))
 
 	body := rec.Body.String()
@@ -648,7 +648,7 @@ func TestLandingPageOffersTheInstallCommands(t *testing.T) {
 	// Anything but / is not the landing page; /healthz and /install.sh share
 	// this mux and must not be swallowed.
 	rec404 := httptest.NewRecorder()
-	serveLanding(newDistributor(dir), "https://x", "")(rec404, httptest.NewRequest("GET", "/nope", nil))
+	serveLanding(newDistributor(dir), "https://x", "", true)(rec404, httptest.NewRequest("GET", "/nope", nil))
 	if rec404.Code != 404 {
 		t.Errorf("an unknown path returned %d, not 404", rec404.Code)
 	}

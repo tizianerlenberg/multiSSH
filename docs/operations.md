@@ -120,6 +120,28 @@ rate limited, and enrolment writes nothing to the proxy — so none of this adds
 anything to back up. A revoked identity key is refused at `/enroll` too, rather
 than being handed a certificate that would then fail forever at connect time.
 
+Every certificate `/enroll` issues names the password it was issued with, and
+`ssh proxy` lists those machines apart from the ones you signed offline (see
+[Two trust classes](security.md#two-trust-classes)). Give passwords names that
+say who or what they are for: the name is what the listing shows. Characters
+other than letters, digits, `.`, `_` and `-` are replaced with `_` in the
+certificate.
+
+### Switching enrolment off
+
+```bash
+multissh-proxy ... -disable-enrol
+```
+
+When every machine is signed offline (`-sign`), `/enroll` — the only endpoint
+reachable without a key — need not exist. With `-disable-enrol` it answers
+`403` saying enrolment is switched off, without reading the password file or
+running a single password check; the page at `/` drops the install commands,
+and the installer refuses a fresh install before it asks for anything.
+Updating, rolling back and uninstalling installed machines still work, since
+the installer is still served. The flag lives in the systemd unit like every
+other.
+
 ---
 
 ## Deploying the proxy

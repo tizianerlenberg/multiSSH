@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -126,6 +127,7 @@ type entry struct {
 	platform  string // "" when not reported or not printable
 	online    bool
 	lastSeen  string
+	origin    string // a token from origin.go, already validated
 }
 
 // connectName is what to type: the friendly name where there is one.
@@ -140,13 +142,17 @@ func (e entry) connectName() string {
 // whose name cannot be printed safely. Names come from the agent's certificate
 // and are validated on the way in; this is the second check, at the point
 // where a bad one would do damage.
+//
+// Grouped by trust class as the listing is (origin.go), connected before
+// remembered within a class, so find and config put offline-signed machines
+// first too.
 func entries(list []target, missing []sighting) []entry {
 	var out []entry
 	for _, t := range list {
 		if !sshx.ValidCanonicalName(t.Canonical) {
 			continue
 		}
-		e := entry{canonical: t.Canonical, online: true}
+		e := entry{canonical: t.Canonical, online: true, origin: safeOrigin(t.Origin)}
 		if sshx.ValidFriendlyName(t.Friendly) {
 			e.friendly = t.Friendly
 		}
@@ -159,9 +165,22 @@ func entries(list []target, missing []sighting) []entry {
 		if !sshx.ValidCanonicalName(m.Name) {
 			continue
 		}
-		out = append(out, entry{canonical: m.Name, lastSeen: ago(m.When)})
+		out = append(out, entry{canonical: m.Name, lastSeen: ago(m.When), origin: safeOrigin(m.Origin)})
 	}
+	sort.SliceStable(out, func(i, j int) bool { return classOf(out[i].origin) < classOf(out[j].origin) })
 	return out
+}
+
+// safeOrigin keeps a token only if it is one origin.go produces. One that is
+// not, but claims a password, still sorts with the enrolled machines.
+func safeOrigin(o string) string {
+	switch {
+	case validOrigin(o):
+		return o
+	case strings.HasPrefix(o, "password"):
+		return "password"
+	}
+	return ""
 }
 
 // commandResult is what one exec request produces.
@@ -208,7 +227,8 @@ func findTargets(term, user string, addr proxyAddr, all []entry) commandResult {
 		if !e.online {
 			fmt.Fprintf(&b, "  NOT CONNECTED, last seen %s", e.lastSeen)
 		}
-		b.WriteString("\n  to connect:\n")
+		fmt.Fprintf(&b, "\n  %s\n", originNote(e.origin))
+		b.WriteString("  to connect:\n")
 		fmt.Fprintf(&b, "  ssh -J %s %s\n", addr.jumpSpec(user), e.connectName())
 	}
 	if n == 0 {
@@ -268,6 +288,7 @@ func sshConfig(user string, addr proxyAddr, all []entry) string {
 		}
 		aliases = append(aliases, e.canonical)
 		b.WriteString("\n")
+		fmt.Fprintf(&b, "# %s\n", originNote(e.origin))
 		if !e.online {
 			fmt.Fprintf(&b, "# not connected, last seen %s\n", e.lastSeen)
 		}

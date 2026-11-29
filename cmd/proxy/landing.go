@@ -42,7 +42,7 @@ var landingTemplate = template.Must(template.New("landing").Parse(`<!doctype htm
 </style>
 
 <h1>multiSSH</h1>
-<p>Run one of these on a machine to make it reachable through this proxy.
+{{if .Enrol}}<p>Run one of these on a machine to make it reachable through this proxy.
    You will be asked for an enrolment password.</p>
 
 <h2>Linux &amp; macOS</h2>
@@ -57,14 +57,17 @@ var landingTemplate = template.Must(template.New("landing").Parse(`<!doctype htm
    is deliberate: piping into <code>iex</code> closes your window if anything
    goes wrong, and cannot take options.</p>
 
-<h2>Then</h2>
+{{else}}<p>Enrolment is switched off on this proxy. Machines are added by its
+   operator, who signs their certificates offline.</p>
+{{end}}
+<h2>{{if .Enrol}}Then{{else}}Connecting{{end}}</h2>
 {{if .UserHost}}<div class="box"><button>copy</button><pre>ssh {{.UserHost}}</pre></div>{{else}}<div class="box"><pre>ssh &lt;this proxy&gt;</pre></div>{{end}}
 <p>Lists what is connected, and shows each target's host key so you can check it
    on first connect.</p>
 
 <footer>
   {{.Builds}} agent build{{if ne .Builds 1}}s{{end}} available, version <code>{{.Version}}</code>.
-  This page is public; enrolment still needs the password.
+  This page is public{{if .Enrol}}; enrolment still needs the password{{end}}.
 </footer>
 
 <script>
@@ -88,7 +91,10 @@ for (const b of document.querySelectorAll('button')) {
 // serveLanding renders the page. userHost is only a hint for the ssh example;
 // the proxy has no reliable way to know the address and port a client reaches
 // it on, since that side deliberately bypasses the reverse proxy.
-func serveLanding(dist *distributor, baseURL, userHost string) http.HandlerFunc {
+//
+// With enrol false the install commands are left out: they could only fail,
+// and the page would otherwise still talk of a password.
+func serveLanding(dist *distributor, baseURL, userHost string, enrol bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -101,11 +107,13 @@ func serveLanding(dist *distributor, baseURL, userHost string) http.HandlerFunc 
 			UserHost string
 			Builds   int
 			Version  string
+			Enrol    bool
 		}{
 			BaseURL:  strings.TrimSuffix(baseURL, "/"),
 			UserHost: userHost,
 			Builds:   len(hashes),
 			Version:  version,
+			Enrol:    enrol,
 		})
 	}
 }

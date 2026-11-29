@@ -236,16 +236,23 @@ $ ssh proxy
 
  ONLINE (2)
 
-   homeserver       homeserver.4kfq2wtnbxue       v1 current
+   -- signed offline (1)
+
+   homeserver  homeserver.4kfq2wtnbxue  linux  v1 current
        host key  SHA256:/XmRlLQzuatMnjzd87t4qacwiU+MNBNBwdkce60vTz4
        identity  SHA256:RJFA4HSiW9NQTFaJxSkTq1Zeu2dDIKpQIJjmO8yxe3Q
-   laptop           laptop.2pw3653v75s3           v1 OUTDATED
+
+   -- enrolled with a password (1)
+
+   laptop      laptop.2pw3653v75s3      linux  v1 OUTDATED  password "laptops"
        host key  SHA256:S24BJx1KW8bOzfIfTjNSByiP22NMpgLiJ3R/XpGwbtA
        identity  SHA256:A/i8701DJUjVoBfI04Ae16VrJBpXDLA7p/yWs8EUu3Y
 
  NOT CONNECTED (1)
 
-   ! oldbox.7hs3kqp2mfxa   last seen 94d ago
+   -- signed offline (1)
+
+   ! oldbox.7hs3kqp2mfxa    last seen 94d ago
 
    ! not seen in over 720h0m0s
 
@@ -270,6 +277,14 @@ because they are easy to confuse and only one of them is for verifying:
 machine runs a binary this proxy still serves — see
 [updating agents](docs/operations.md#updating-agents).
 
+Machines are grouped by how their certificate was issued: **signed offline**
+with `-sign` first, then **enrolled with a password** through `/enroll`, each
+tagged with the password it used. A machine someone enrolled with a leaked
+password, named like one of yours, lands in the second group rather than
+beside your own. Certificates issued before this marking existed carry no
+origin and are listed as **origin not recorded**; see
+[Two trust classes](docs/security.md#two-trust-classes).
+
 ### Commands
 
 `ssh proxy` takes a command, for scripts and for finding one machine among
@@ -278,6 +293,7 @@ many. No terminal or console is involved; each is an ordinary `exec`.
 ```bash
 $ ssh proxy find home
 homeserver.4kfq2wtnbxue  (homeserver)  linux
+  signed offline
   to connect:
   ssh -J you@proxy.example.net:2022 homeserver
 
@@ -289,7 +305,9 @@ $ ssh homeserver
 each with the command to reach it, and exits 1 when nothing matches. `config`
 prints Host blocks: one for the proxy, called `multissh`, and one per target
 jumping through it, under its friendly and canonical names. Machines that are
-remembered but not connected are included under their canonical name.
+remembered but not connected are included under their canonical name. Both
+mark each machine with its origin (a line in `find`, a comment in `config`)
+and list offline-signed machines first.
 
 The proxy's address in that output comes from `-ssh-host` (`host`,
 `host:port` or `host -p port`), and the user from the name you connected

@@ -23,6 +23,12 @@ that surfaces as an inexplicable failure months later.
   not match its struct exactly — so adding a field directly would break every
   agent already in the field. There is a test that fails if that ever stops
   being true.
+- Agent certificates may carry **extensions** the proxy reads, such as the
+  origin marker (see [Two trust classes](security.md#two-trust-classes)).
+  Extensions are non-critical: agents never inspect them and an implementation
+  that does not know one ignores it, so adding one needs no version. A
+  *critical option* would be refused by every verifier that does not know it,
+  and would need one.
 
 ---
 

@@ -15,6 +15,9 @@ PROXIES='__PROXIES__'
 CA_KEY='__CA__'
 VERSION='__VERSION__'
 HASHES='__HASHES__'
+# "off" when the proxy runs with -disable-enrol: updates still work, a fresh
+# install is refused before anything is asked or written.
+ENROL='__ENROL__'
 
 MODE=install
 REENROLL=
@@ -524,6 +527,10 @@ if [ "$MODE" = update ]; then
 fi
 
 # ---------------------------------------------------------------- install
+
+if [ "$ENROL" = off ]; then
+    die "enrolment is switched off on this proxy; machines are added by its operator with -sign"
+fi
 
 DEFAULT_NAME=$(hostname 2>/dev/null || echo machine)
 DEFAULT_NAME=$(echo "$DEFAULT_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/\..*//; s/[^a-z0-9-]/-/g')

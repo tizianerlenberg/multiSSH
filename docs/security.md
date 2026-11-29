@@ -94,6 +94,54 @@ wanting the same name keeps its canonical name and the clash is logged rather
 than silently resolved. That file is **advisory**: losing it costs a convenient
 name, never access.
 
+### Two trust classes
+
+A machine reaches the proxy's listing one of two ways, and they are not the
+same claim:
+
+- **signed offline** — `proxy -sign`, run by someone holding `proxy_ca_key`,
+  for example from a configuration repository;
+- **enrolled with a password** — `/enroll`, the one endpoint reachable without
+  a key, by anyone who knows an enrolment password.
+
+Both get exactly the same access; this is not access control. What differs is
+how much it takes to appear in the list, so the listing keeps them apart. A
+machine someone enrolled with a leaked password and named like one of yours
+shows up under *enrolled with a password*, tagged with that password, instead
+of blending in with the machines you signed yourself. `ssh proxy find` and
+`ssh proxy config` carry the same mark per entry and the same order.
+
+The origin is recorded **in the certificate**, as an extension the authority
+signs, so an agent cannot choose it:
+
+| Issued by | Extension | Listed as |
+|---|---|---|
+| `-sign` | `signed-offline@multissh` (empty) | signed offline |
+| `/enroll` | `enrolled-by@multissh=password:<name>` | enrolled with a password |
+| either, before this marking existed | none | origin not recorded |
+
+The password name is sanitised to letters, digits, `.`, `_` and `-` before it
+is signed in. Extensions are non-critical, so agents and OpenSSH ignore them
+and no protocol version changes; the proxy remembers each machine's origin in
+`last_seen`, so a machine that is not connected stays in its class.
+
+**Certificates from before the marking are their own class, deliberately.**
+Until then `-sign` and `/enroll` issued byte-for-byte equivalent certificates,
+so nothing can tell them apart afterwards. Filing them as *signed offline* would
+put any older password enrolment — including one made with a password that has
+since leaked — exactly where this is meant to stop it hiding. That is also why
+`-sign` now marks its certificates positively rather than relying on the
+absence of a password marker. To move an older machine you trust, re-sign its
+identity key with `-sign` and replace `agent_identity-cert.pub` on it; the
+identity key, and so revocation, are unchanged.
+
+`-disable-enrol` switches `/enroll` off entirely, for a proxy whose machines
+are all signed offline; see [Switching enrolment off](operations.md#switching-enrolment-off).
+There is still no expiry for enrolled certificates: an expired certificate
+locks a machine out until someone re-enrols it on site, which is the situation
+this tool exists for. Stale entries show as `not seen in over …` and go with
+`-forget`; a machine you do not control goes with `-revoke`.
+
 ### Recovering the proxy
 
 **Back up `proxy_ca_key` once.** Not after every enrollment — once, ever.
@@ -180,7 +228,8 @@ so in its own header.
 
 ⚠️ Revocation bars a **key**, not a machine. Anyone still holding a valid
 enrolment password can enrol the same machine afresh under a new key. If the
-hardware is genuinely out of your hands, `-remove-password` too.
+hardware is genuinely out of your hands, `-remove-password` too, or switch
+enrolment off with `-disable-enrol`.
 
 ### Verified by test
 
@@ -211,6 +260,15 @@ The routing and identity boundaries:
   carries only directives the proxy wrote
 - a reconnecting agent cannot be deregistered by the ghost connection it
   replaced
+- a certificate from `/enroll` names its password (sanitised) and one from
+  `-sign` is marked offline; the listing, `find` and `config` group machines
+  by that origin, offline-signed first, and a certificate without either is
+  listed as origin not recorded rather than as offline-signed; a malformed
+  origin cannot reach the generated config, and the deploy scripts still parse
+  the grouped listing
+- with `-disable-enrol`, `/enroll` answers 403 without a password check, and
+  neither its answer nor the page at `/` mentions a password; the installer
+  refuses a fresh install before asking for anything
 - the proxy survives being destroyed: with only `proxy_ca_key` restored and a
   brand new host key, the agent re-registers unaided
 - `sftp` moves files in both directions through the tunnel (`scp` rides the same
@@ -286,7 +344,8 @@ lightly tested rather than proven. Connection caps exist (`-max-user-connections
 `-max-agent-connections`, enforced before the handshake) and failed handshakes
 and `/enroll` attempts are rate limited per source — but the source is only
 trustworthy behind a reverse proxy listed in `-trusted-proxies` (default
-loopback), so set that correctly if you front it with anything else.
+loopback), so set that correctly if you front it with anything else. If you
+do not need password enrolment, `-disable-enrol` removes that endpoint.
 
 What is genuinely *not* there: **no per-user access control** — any key in
 `users_authorized_keys` reaches every registered target — and the **unsigned
