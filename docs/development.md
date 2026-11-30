@@ -68,8 +68,12 @@ parse check of `install.ps1`. A native Windows job exercises worker startup,
 promotion of a running image and the registration timeout. On Windows, the
 installer tests check pre-existing state and ACLs and run `-Rollback` with a
 mapped executable. They verify restoration after a failed swap and exercise
-the restart fallback. The installer service and scheduled task are covered
-by script assertions.
+the restart fallback. A separate job installs, re-enrols and uninstalls the
+real agent on the runner, with its service, scheduled tasks and system
+directories (`MULTISSH_TEST_WINDOWS_INSTALL=1`). Another does the same for
+systemd (`MULTISSH_TEST_SYSTEMD=system` or `user`). Set those variables only
+on a machine that is thrown away afterwards; without them the tests are
+skipped. launchd is only ever a stand-in.
 
 A separate CI job runs `nix flake check`: both packages build, and a NixOS VM
 test brings up a proxy and an agent configured only through the modules and

@@ -388,6 +388,18 @@ The operational properties:
 - fresh system installs refuse state left without an install manifest before
   using its files. Windows also checks existing system state ownership and ACLs
   before using its manifest
+- a re-enrolment, or an install over a running agent, ends with the agent
+  restarted: the process runs the new binary with the new arguments, and nothing
+  stops the old one before the last file is written. Run as a child of the agent
+  it restarts, for Linux and macOS in both scopes against stand-ins for
+  `systemctl` and `launchctl`, and in CI on a real systemd in both scopes
+- on Windows CI, with the real agent: re-enrolment restarts the service and
+  replaces the scheduled task of an older system install, both with the one-shot
+  task and without it; system state with the ACL an older installer left is
+  refused, uninstalled and followed by an install with a new key; the uninstall
+  does not read a manifest, does not follow a junction, symlink or hard link in
+  or in place of the state directory, and does not report success while
+  something is left
 - `/healthz` reports without naming a single target
 - a withdrawn enrolment password stops working on reload, and a corrupt
   password file leaves the previous set in force rather than disabling enrolment
@@ -424,9 +436,10 @@ reasons the end-to-end package explains; the rest are simply not automated yet.
 - X11 and agent forwarding are refused (only `exec`/`subsystem` refusal is tested)
 - the installer works over real TLS through real Caddy (Caddy appears only in a
   comment and the manual walkthrough)
-- the Windows and macOS install paths on real hardware — both have been run
-  and work, but only by hand: in `go test` the installers are covered by
-  assertions against their rendered text and nothing more
+- the macOS install path on a real launchd — it has been run and works, but
+  only by hand: the tests run it on Linux against a stand-in for `launchctl`
+- a re-enrolment or uninstall on Windows through a real session of the agent;
+  the tests check the order of its steps and start it from outside
 
 ### Reading the commit history
 
@@ -466,5 +479,6 @@ and POSIX update paths** described under [Update trust](operations.md#update-tru
 | 🟡 | Proxy configuration is entirely flags, held in the systemd unit. | `install-proxy.sh` writes the unit once and never overwrites it, so changes are edited on the server. |
 | 🟡 | A stable release rolls out automatically on Linux, macOS and Windows. | Use beta to test before promotion. Automatic rollback covers builds that fail to register within three minutes. A regression that still registers needs a corrective release with a higher version. |
 | 🟡 | **Bootstrap and legacy management scripts trust the proxy.** | Current management scripts trigger signed checks. Older Windows and POSIX installations need a one-time migration, including replacement of the saved management script. See [Update trust](operations.md#update-trust). |
+| 🟡 | **Windows system agents installed by an older installer** may have a state directory that inherited its access rights from `%ProgramData%`, so that any local user could read the private host key. | The installer refuses such state for everything but `-Uninstall`. Reinstall with a new key and revoke the old one; see [operations](operations.md#windows-system-agents-installed-by-an-older-installer). |
 | 🟡 | Revocation is **per-proxy**: `-revoke` on the primary does not reach a standby, which enforces its own list. | Matters only if you run standbys. Until then, moot; when you do, copy `revoked_keys` across as part of revoking. |
 | ⚪ | A machine that enrolled but never once connected is invisible to the proxy — enrolment writes nothing there. | The installer reports success on the target instead. |

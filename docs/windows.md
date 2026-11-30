@@ -47,7 +47,15 @@ for yourself *from* an elevated shell, say.
 A fresh system install requires an unused state path. If the installer finds
 an existing directory without a manifest, review it and move it aside before
 retrying. Updates and `-Reenroll` can reuse state from an installation whose
-manifest and files pass the ownership and access checks.
+manifest and files pass the ownership and access checks. State that does not
+pass was accessible to local users and cannot be repaired; see
+[Windows system agents installed by an older installer](operations.md#windows-system-agents-installed-by-an-older-installer).
+
+`-Reenroll` restarts the running agent as its last step, with the new binary and
+arguments. A system agent that still runs as a scheduled task, from before the
+service, becomes a service and the task is removed. The restart is a one-shot
+scheduled task that needs nothing from the state directory. Where none can be
+registered, the agent is ended and its service or task starts it again.
 
 See [Update trust](operations.md#update-trust) for signed update checks and
 migration from older management scripts.
@@ -61,6 +69,21 @@ service or task restarts the agent, which closes any active sessions. The
 saved image and the [release floor](operations.md#publishing-signed-releases)
 are preserved. Installations with an older `manage.ps1` need the current
 script for rollback while running.
+
+#### Uninstalling
+
+`-Uninstall` never reads the state directory. It stops and removes the service,
+the scheduled tasks and the two directories of its scope, all by the fixed names
+above, so it also works on state the installer refuses, and on a state directory
+without a manifest that something else put there (a fresh install refuses that
+one until it is moved aside or uninstalled). Links are deleted as links, never
+followed. It prints `removed.` only when all of it is gone, and otherwise what
+is left and why.
+
+Run it from outside the agent it removes. A system uninstall started in a
+session of that same agent is refused before it changes anything. A user
+uninstall deletes the keys first; the session then ends with the agent, and the
+log and the binary may be left behind.
 
 When the other scope is already installed, the suggested name avoids the one it
 holds — `winbox-user` beside `winbox` — because both agents can ask for a

@@ -28,7 +28,10 @@ irm https://multissh.example.com/install.ps1 | iex                    # windows,
 Re-running the installer on an enrolled machine triggers a signed release
 check. On Linux and macOS it restarts the agent. On Windows it queues a check
 in the running agent. Pass `--reenroll` on POSIX or `-Reenroll` on Windows to
-enrol again while keeping the host key and machine name. Set startup
+enrol again while keeping the host key and machine name. That restarts the
+agent as its last step, after every file is written and everything is printed,
+so it can be run through the agent itself; the session ends with the restart.
+Set startup
 options at enrolment by passing `--update-channel=beta` or `--no-self-update`
 to `install.sh`. On an existing Linux or macOS install, edit the systemd unit
 or launchd plist to pass `-update-channel=beta` or `-self-update=false` and
@@ -46,6 +49,8 @@ installs system-wide, anyone else installs for themselves.
 A fresh system install requires an unused state path. Review and move any
 leftover state without a manifest aside before retrying. If you customise a
 POSIX system state path, use a parent directory controlled by the administrator.
+On Windows, `-Uninstall` also deletes such leftover state, without reading
+anything in it; see [Windows](windows.md#uninstalling).
 
 **Private keys are generated on the target and never transmitted.** The
 initial installer and binary come from the proxy. On first enrolment, the
@@ -506,8 +511,50 @@ a console). Plan for that before starting.
    offline, run `multissh-proxy -sign agent_host_key.pub -sign-label <name>`
    and install with the resulting `agent_host_key-cert.pub`.
 
+   **An agent re-enrolled with an older installer needs a restart.** Installers
+   served by a proxy from before this was fixed wrote the new binary,
+   certificate and unit and left the old process running, which the proxy goes
+   on refusing. `systemctl daemon-reload && systemctl restart multissh-agent`
+   (with `--user` for a user install) starts the new one. On macOS,
+   `launchctl bootout` the job `net.multissh.agent` and `launchctl bootstrap`
+   its plist again; `kickstart` keeps the old arguments. On Windows, run the
+   current installer with `-Reenroll` once more: besides not restarting the
+   agent, the older one failed to update the command line of an existing
+   service.
+
+   **A Windows system agent whose state is refused cannot be carried over.**
+   See [below](#windows-system-agents-installed-by-an-older-installer).
+
 Users change nothing: the proxy is still trusted through `@cert-authority` for
 itself only, and targets keep their host keys.
+
+## Windows system agents installed by an older installer
+
+Older installers could leave `%ProgramData%\multiSSH` with the access rights it
+inherits from `%ProgramData%`: every local user could read it, the private host
+key included, and create files in it. The current installer refuses such state
+(`refusing system state with an untrusted ACL`, or `owner`) for `-Reenroll`,
+`-Update`, `-Rollback` and `-StartOnly`. Tightening the rights would not help:
+the key may have been read already, and its certificate does not expire. Treat
+the key as exposed and reinstall with a new one.
+
+From an elevated PowerShell on the machine, or through its user-scope agent if
+that gives you one, but not through the system agent itself:
+
+```powershell
+$i = 'https://multissh.example.com/install.ps1'
+& ([scriptblock]::Create((irm $i -UseBasicParsing))) -Uninstall -Scope system
+& ([scriptblock]::Create((irm $i -UseBasicParsing))) -Scope system
+```
+
+Run the installer from memory like this, or from a directory only
+administrators can write to. **Never run `manage.ps1` from the refused
+directory**: it is one of the files a local user may have replaced.
+
+Then [revoke](security.md#revoking-a-machine) the old host key, and
+[forget](#clearing-out-machines-that-are-gone) the old machine so that the new
+one gets its friendly name. The new key means a new canonical name, and a
+`HOST KEY CHANGED` warning for anyone who had pinned the friendly name.
 
 ## Changing who can log in
 

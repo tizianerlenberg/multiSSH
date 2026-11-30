@@ -26,7 +26,14 @@ restarted — by which point the update is already committed. If the script is
 killed before that, the old agent is still running and the next restart picks
 up the new binary. There is no window in which the machine has neither.
 
-`--uninstall` is ordered the same way, for the same reason.
+`--uninstall` is ordered the same way, for the same reason, and so is
+`--reenroll`: unit and manifest are written and everything is printed before the
+restart that may end the script. launchd needs one more step, because it keeps
+the arguments a job was loaded with. The job has to be booted out and loaded
+again, and a one-shot job of its own does that. On Windows the service or task
+is updated first, and a one-shot task, carrying its whole command, restarts it.
+A system uninstall cannot be ordered that way there, since open files cannot be
+deleted, and is refused in a session of the agent it removes.
 
 The outgoing binary is kept as `.prev`, so `--rollback` works, over the tunnel,
 without the proxy.
