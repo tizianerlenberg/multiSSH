@@ -459,7 +459,8 @@ func TestPowerShellSupportsBothScopes(t *testing.T) {
 	// service now. Checked against that function alone: the one-shot restart
 	// task legitimately runs as SYSTEM, and asserting over the whole script
 	// made a correct change look like a regression.
-	starter := section(t, script, `^function Start-Agent\(\$argline\) \{`, `^\}`)
+	starter := section(t, script, `^function Set-AgentDefinition\(\$argline\) \{`, `^\}`) +
+		section(t, script, `^function Start-Agent\(\$argline\) \{`, `^\}`)
 	if strings.Contains(starter, "-LogonType ServiceAccount") {
 		t.Error("Start-Agent still registers a scheduled task for the system scope; it installs a service now")
 	}
@@ -680,21 +681,32 @@ func TestPowerShellUninstallKillsTheRunningAgent(t *testing.T) {
 	script := withoutComments(powershellInstaller(t))
 	body := section(t, script, `^if \(\$Uninstall\) \{`, `^\}`)
 
-	if !strings.Contains(body, "$running = @(Find-AgentProcesses $m.binary)") {
+	if !strings.Contains(body, "$running = @(Find-AgentProcesses $Binary)") {
 		t.Fatal("uninstall does not locate the running agent process")
 	}
-	if !strings.Contains(body, "Stop-Process -Force") {
+	stop := section(t, script, `^function Stop-AgentProcesses\(\$known\) \{`, `^\}`)
+	if !strings.Contains(body, "Stop-AgentProcesses $running") || !strings.Contains(stop, "Stop-Process -Force") {
 		t.Error("uninstall never kills the running agent")
 	}
-	// Captured before the binary is renamed, or it can no longer be matched.
+	// Captured before the service and the task are gone.
 	find := strings.Index(body, "Find-AgentProcesses")
-	move := strings.Index(body, "Move-Item -Force $m.binary")
-	kill := strings.Index(body, "Stop-Process -Force")
-	if find > move {
-		t.Error("the running process is looked up after the binary is renamed aside")
+	remove := strings.Index(body, "Remove-AgentTask")
+	kill := strings.Index(body, "Stop-AgentProcesses $running")
+	if find > remove || remove > kill {
+		t.Error("the running process must be looked up before the agent is unregistered, and killed after")
 	}
-	if kill < move {
-		t.Error("the agent is killed before the files are removed; an uninstall over the tunnel would not finish")
+	// Run over its own tunnel the script ends with the agent, so the keys go
+	// first in a user install, and a system install refuses before anything.
+	refuse := strings.Index(body, "if ($inside -and $Scope -eq 'system') {")
+	keys := strings.Index(body, "[void](Remove-Tree $StateDir)")
+	if refuse < 0 || refuse > remove || keys < remove || keys > kill {
+		t.Error("an uninstall over the tunnel would not finish")
+	}
+	// Nothing in the state directory may decide what is stopped or deleted.
+	for _, unwanted := range []string{"Get-Manifest", "$m.", "Get-Content", "Remove-Item", "takeown", "icacls"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("uninstall uses %s", unwanted)
+		}
 	}
 
 	// Matched by path so that uninstalling one scope leaves the other running.
@@ -836,15 +848,23 @@ func TestPowerShellRestartsFromOutsideTheSession(t *testing.T) {
 	}
 
 	sched := section(t, script, `^function Try-ScheduleRestart \{`, `^\}`)
-	if !strings.Contains(sched, "-EncodedCommand $enc") {
+	command := section(t, script, `^function Get-RestartArguments \{`, `^\}`)
+	if !strings.Contains(sched, "Get-RestartArguments") || !strings.Contains(command, "-EncodedCommand $enc") {
 		t.Error("the scheduled command is not encoded, so quoting decides whether it runs")
 	}
 	if !strings.Contains(sched, "catch") {
 		t.Error("a failure to register the task is not caught, so the fallback never runs")
 	}
 
-	// And the other half: a -StartOnly mode for the task to invoke, which does
-	// the stop and start and then removes itself.
+	// The scheduled command stands on its own: the saved manage.ps1 is whatever
+	// the last successful download of it left behind.
+	restartCommand := section(t, script, `^function Get-RestartCommand \{`, `^\}`)
+	if strings.Contains(restartCommand+command+sched, "manage.ps1") || strings.Contains(restartCommand, "StartOnly") {
+		t.Error("the scheduled restart depends on the saved manage.ps1")
+	}
+
+	// And a -StartOnly mode to apply changed arguments by hand, which does the
+	// stop and start and cleans up after a restart task.
 	if !strings.Contains(script, "if ($StartOnly) {") {
 		t.Error("there is no -StartOnly mode for the scheduled task to call")
 	}

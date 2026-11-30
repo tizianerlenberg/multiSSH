@@ -255,11 +255,37 @@ svc_stop() {
         darwin-*)     launchctl bootout "$LAUNCH_DOMAIN/net.multissh.agent" 2>/dev/null || true ;;
     esac
 }
-svc_start() {
+# launchd_loaded_in prints the domain the job is loaded in, and fails when it
+# is not loaded. A user job ends up in user/UID rather than gui/UID when it was
+# loaded without a graphical login.
+launchd_loaded_in() {
+    for _dom in "$LAUNCH_DOMAIN" "user/$(id -u)"; do
+        if [ "$_dom" != "$LAUNCH_DOMAIN" ] && [ "$SCOPE" != user ]; then continue; fi
+        if launchctl print "$_dom/net.multissh.agent" >/dev/null 2>&1; then
+            echo "$_dom"
+            return 0
+        fi
+    done
+    return 1
+}
+# svc_active is true when the service manager is running an agent or about to.
+# "activating" matters: an agent the proxy refuses may well be between restarts.
+svc_active() {
     case "$OS-$SCOPE" in
-        linux-system) systemctl daemon-reload; systemctl enable --now "$(svc_name)" ;;
+        linux-system) _state=$(systemctl is-active "$(svc_name)" 2>/dev/null) || true ;;
+        linux-user)   _state=$(systemctl --user is-active "$(svc_name)" 2>/dev/null) || true ;;
+        darwin-*)     launchd_loaded_in >/dev/null; return ;;
+    esac
+    case "$_state" in active|activating|reloading|deactivating) return 0 ;; esac
+    return 1
+}
+# svc_enable makes the manager read what was written and start it at boot, and
+# touches nothing that is running.
+svc_enable() {
+    case "$OS-$SCOPE" in
+        linux-system) systemctl daemon-reload && systemctl enable "$(svc_name)" || return 1 ;;
         linux-user)
-            systemctl --user daemon-reload; systemctl --user enable --now "$(svc_name)"
+            systemctl --user daemon-reload && systemctl --user enable "$(svc_name)" || return 1
             # Without lingering the user manager is torn down at logout and not
             # started until the next login, so the agent is absent for exactly
             # the machine states a rescue tool exists for: nobody logged in.
@@ -273,6 +299,13 @@ svc_start() {
                 fi
             fi
             ;;
+    esac
+}
+svc_start() {
+    svc_enable || die "the service manager refused the new unit; the agent is installed but not started"
+    case "$OS-$SCOPE" in
+        linux-system) systemctl start "$(svc_name)" ;;
+        linux-user)   systemctl --user start "$(svc_name)" ;;
         darwin-*)
             mkdir -p "$(dirname "$PLIST")"
             launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST" 2>/dev/null || launchctl load "$PLIST"
@@ -291,6 +324,73 @@ svc_restart() {
         darwin-*)     launchctl kickstart -k "$LAUNCH_DOMAIN/net.multissh.agent" ;;
     esac
 }
+
+# svc_replace restarts a running agent with the definition just written. Like
+# svc_restart it may take this script down with it, so it comes last: every
+# file written, every line printed.
+#
+# systemd has read the new unit in svc_enable, and finishes a queued restart
+# even if it kills the systemctl that asked. launchd keeps the arguments it
+# loaded -- kickstart -k would start the old ones again -- so the job has to be
+# booted out and loaded anew, and the script that does so has to survive the
+# first half. A one-shot job of its own does; a child of this shell, hung up
+# with the session, might not and is only the fallback.
+svc_replace() {
+    case "$OS-$SCOPE" in
+        linux-system)
+            systemctl restart "$(svc_name)" ||
+                die "installed, but the running agent could not be restarted; run: systemctl restart $(svc_name)"
+            return ;;
+        linux-user)
+            systemctl --user restart "$(svc_name)" ||
+                die "installed, but the running agent could not be restarted; run: systemctl --user restart $(svc_name)"
+            return ;;
+    esac
+    _dom=$(launchd_loaded_in) || _dom=$LAUNCH_DOMAIN
+    _job=net.multissh.agent.restart
+    _jobfile="$STATE/restart.plist"
+    # Expanded by the shell that runs it, not by this one. The bootout is not
+    # complete when it returns, and bootstrap fails until it is: hence retries.
+    # shellcheck disable=SC2016
+    _cmd='sleep 2
+launchctl bootout "$1/net.multissh.agent" || launchctl unload "$2"
+n=0
+until launchctl bootstrap "$1" "$2"; do
+    n=$((n + 1))
+    if [ "$n" -ge 60 ]; then launchctl load "$2"; break; fi
+    sleep 1
+done
+rm -f "$3"
+launchctl bootout "$1/net.multissh.agent.restart"'
+    launchctl bootout "$_dom/$_job" >/dev/null 2>&1 || true
+    if {
+        cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$_job</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>$(printf '%s' "$_cmd" | xml_escape)</string>
+    <string>restart</string>
+    <string>$(printf '%s' "$_dom" | xml_escape)</string>
+    <string>$(printf '%s' "$PLIST" | xml_escape)</string>
+    <string>$(printf '%s' "$_jobfile" | xml_escape)</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+    } > "$_jobfile" && chmod 0600 "$_jobfile" &&
+        launchctl bootstrap "$_dom" "$_jobfile" 2>/dev/null; then
+        return
+    fi
+    nohup /bin/sh -c "$_cmd" restart "$_dom" "$PLIST" "$_jobfile" >/dev/null 2>&1 </dev/null &
+}
+
+# & and < are legal in a path and would produce a plist launchd refuses to
+# parse, which it reports as the job simply not existing.
+xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
 # set_manifest_version rewrites just the version line, leaving the paths and
 # identity the manifest records untouched.
@@ -311,9 +411,9 @@ save_manage_copy() {
     if [ -n "${SCRIPT_SELF:-}" ]; then
         cp "$SCRIPT_SELF" "$_dest.tmp" || die "could not save the local management script"
     else
-        fetch "$BASE_URL/install.sh" "$_dest.tmp" || return 0
+        fetch "$BASE_URL/install.sh" "$_dest.tmp" || { rm -f "$_dest.tmp"; return 1; }
     fi
-    chmod 0700 "$_dest.tmp"
+    chmod 0700 "$_dest.tmp" || return 1
     mv "$_dest.tmp" "$_dest"
 }
 
@@ -650,9 +750,6 @@ EOF
         # undid the scope split silently -- a user install enrolled, then died
         # writing to /Library/LaunchDaemons.
         mkdir -p "$(dirname "$PLIST")"
-        # & and < are legal in a path and would produce a plist launchd
-        # refuses to parse, which it reports as the job simply not existing.
-        xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
         {
             cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -689,14 +786,15 @@ M_INSTALLED='$(date -u +%Y-%m-%dT%H:%M:%SZ)'
 EOF
 chmod 0600 "$MANIFEST"
 
-# Keep a copy so update and uninstall work with the proxy gone.
-save_manage_copy
+# Keep a copy so update and uninstall work with the proxy gone. Not having one
+# must not keep the agent from being started or restarted below, which does not
+# depend on it.
+(save_manage_copy) || echo "note: could not save $STATE/manage.sh; run the installer again to get it" >&2
 
-svc_start
+print_summary() {
+    cat <<EOF
 
-cat <<EOF
-
-  installed and running
+  $1
 
   canonical  $CANONICAL      always works
   friendly   $(printf "%-22s" "$FRIENDLY") yours unless another machine already holds it
@@ -713,3 +811,17 @@ cat <<EOF
   rather than no agent at all.
 
 EOF
+}
+
+# With an agent already running -- a re-enrolment, or an install whose manifest
+# was lost -- it is still the old binary with the old arguments, and starting
+# the service again would change nothing. This script may be running inside
+# that very agent, so the restart is the last thing it does.
+if svc_active; then
+    svc_enable || die "installed, but the service manager refused the new unit; the running agent was left alone"
+    print_summary "installed; restarting the running agent now"
+    svc_replace
+else
+    svc_start
+    print_summary "installed and running"
+fi
