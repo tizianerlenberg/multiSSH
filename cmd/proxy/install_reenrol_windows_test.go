@@ -57,7 +57,12 @@ func newWinHarness(t *testing.T, scope string) *winHarness {
 	if os.Getenv("MULTISSH_TEST_WINDOWS_INSTALL") != "1" {
 		t.Skip("MULTISSH_TEST_WINDOWS_INSTALL is not set")
 	}
-	dir := t.TempDir()
+	// The runner's %TEMP% has a short name in it; the worker is started under
+	// the long one.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := &winHarness{t: t, scope: scope, dir: dir, dist: filepath.Join(dir, "dist"),
 		users: filepath.Join(dir, "users"), restartRecord: filepath.Join(dir, "record"),
 		installPath: filepath.Join(dir, "install.ps1"), env: append(os.Environ(), "PSModulePath=")}
@@ -89,7 +94,6 @@ func newWinHarness(t *testing.T, scope string) *winHarness {
 	if out, err := exec.Command("go", "build", "-ldflags", "-s -w -H windowsgui", "-o", agent, "../agent").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	var err error
 	if h.base, err = os.ReadFile(agent); err != nil {
 		t.Fatal(err)
 	}
