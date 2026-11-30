@@ -101,7 +101,8 @@ function Test-Admin {
 # There is nothing to repair. Tightening the ACL now does not take back a key
 # that has been read, and whatever was written meanwhile would be trusted from
 # then on. The commands it names run the installer from memory: manage.ps1 in
-# that directory is one of the files that may have been exchanged.
+# that directory is one of the files that may have been exchanged. In a process
+# of their own, because the script's exit would close the window otherwise.
 function Refuse-SystemState($problem) {
     Die @"
 $problem
@@ -114,8 +115,8 @@ treated as exposed, and no update or re-enrolment can make up for that.
 The way out is to uninstall and install afresh, with a new key and so a new
 name. From an elevated PowerShell that is not a session through this agent:
 
-  & ([scriptblock]::Create((irm $BaseUrl/install.ps1 -UseBasicParsing))) -Uninstall -Scope system
-  & ([scriptblock]::Create((irm $BaseUrl/install.ps1 -UseBasicParsing))) -Scope system
+  powershell -NoProfile -Command "& ([scriptblock]::Create((irm $BaseUrl/install.ps1 -UseBasicParsing))) -Uninstall -Scope system"
+  powershell -NoProfile -Command "& ([scriptblock]::Create((irm $BaseUrl/install.ps1 -UseBasicParsing))) -Scope system"
 
 Do not run anything from $SystemStateDir, manage.ps1 included. Then revoke the
 old host key on the proxy; its certificate does not expire.

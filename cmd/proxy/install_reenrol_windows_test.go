@@ -590,7 +590,15 @@ func TestWindowsUntrustedSystemState(t *testing.T) {
 		t.Error("a refused run changed the state")
 	}
 
-	out := h.mustRun("removed.", "-Uninstall")
+	// As the refusal names it: from memory, straight from the proxy.
+	uninstall := exec.Command("powershell.exe", "-NoProfile", "-Command",
+		"& ([scriptblock]::Create((irm "+h.server.URL+"/install.ps1 -UseBasicParsing))) -Uninstall -Scope system -Yes")
+	uninstall.Env = h.env
+	raw, err := uninstall.CombinedOutput()
+	out := string(raw)
+	if err != nil || !strings.Contains(out, "removed.") {
+		t.Fatalf("uninstall: %v\n%s", err, out)
+	}
 	if strings.Contains(out, other.dir) {
 		t.Errorf("the uninstall read the manifest:\n%s", out)
 	}

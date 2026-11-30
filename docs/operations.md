@@ -542,9 +542,8 @@ From an elevated PowerShell on the machine, or through its user-scope agent if
 that gives you one, but not through the system agent itself:
 
 ```powershell
-$i = 'https://multissh.example.com/install.ps1'
-& ([scriptblock]::Create((irm $i -UseBasicParsing))) -Uninstall -Scope system
-& ([scriptblock]::Create((irm $i -UseBasicParsing))) -Scope system
+powershell -NoProfile -Command "& ([scriptblock]::Create((irm https://multissh.example.com/install.ps1 -UseBasicParsing))) -Uninstall -Scope system"
+powershell -NoProfile -Command "& ([scriptblock]::Create((irm https://multissh.example.com/install.ps1 -UseBasicParsing))) -Scope system"
 ```
 
 Run the installer from memory like this, or from a directory only
