@@ -355,11 +355,11 @@ function Test-AgentActive {
 # 0x80070005, while the same call from an ordinary shell succeeds. So it is
 # tried first and must not be relied on.
 #
-# What is left needs no privileges at all: end the agent abruptly and let
-# whatever supervises it put it back. A service has failure actions configured
-# at install (restart after five seconds); the user-scope task has
-# restart-on-failure. A clean stop would not trigger either -- it has to look
-# like a crash, which is precisely what killing it is.
+# What is left for a service needs no privileges at all: end the agent abruptly
+# and let the service manager put it back. The failure actions configured at
+# install do (restart after five seconds). A clean stop would not trigger them --
+# it has to look like a crash, which is precisely what killing it is. For the
+# user-scope task, a detached process does the restart; see Test-Supervised.
 #
 # Either way the service or task has to be up to date before this is called.
 
@@ -447,8 +447,8 @@ function Try-DetachedRestart {
 
 # Whether whatever supervises the agent would bring it back if it were killed.
 # The service manager does, unless the service was only just created beside the
-# old task it replaces. Task Scheduler does not: with its definition registered
-# anew, a task whose process is killed just ends, restart-on-failure or not.
+# old task it replaces. Task Scheduler does not: a task whose process
+# is killed just ends, restart-on-failure or not, as CI on a real one showed.
 function Test-Supervised {
     if ($Scope -eq 'system') {
         $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
