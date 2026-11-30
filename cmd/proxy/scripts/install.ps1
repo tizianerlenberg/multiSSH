@@ -446,15 +446,15 @@ function Try-DetachedRestart {
 }
 
 # Whether whatever supervises the agent would bring it back if it were killed.
-# Not so for a service only just created beside the old task it replaces, nor
-# for a process that was started by hand.
+# The service manager does, unless the service was only just created beside the
+# old task it replaces. Task Scheduler does not: with its definition registered
+# anew, a task whose process is killed just ends, restart-on-failure or not.
 function Test-Supervised {
     if ($Scope -eq 'system') {
         $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
         return -not $service -or $service.Status -eq 'Running'
     }
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    return -not $task -or $task.State -eq 'Running'
+    return -not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
 }
 
 function Restart-Agent($argline, $running) {
@@ -476,7 +476,7 @@ function Restart-Agent($argline, $running) {
             Write-Host "the agent will restart in a few seconds"
             return
         }
-        Die "everything is installed, but the running agent could not be restarted: the new one starts with the next boot or logon, or with the $(if ($Scope -eq 'system') { "service $ServiceName" } else { "task '$TaskName'" })"
+        Die "everything is installed, but the running agent could not be restarted and was left alone: the new one starts with the next boot or logon, or with the $(if ($Scope -eq 'system') { "service $ServiceName" } else { "task '$TaskName'" })"
     }
 
     Write-Host "could not schedule a restart from inside this session; ending the"

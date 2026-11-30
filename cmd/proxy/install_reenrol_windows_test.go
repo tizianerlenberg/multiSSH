@@ -434,6 +434,18 @@ func TestWindowsReenrolUserTask(t *testing.T) {
 	}
 	h.waitForAgent(nil)
 	key := h.key()
+	// PROBE, temporary: is an untouched task restarted after a kill?
+	for _, p := range h.processes() {
+		exec.Command("taskkill.exe", "/F", "/PID", fmt.Sprint(p.ProcessId)).Run()
+	}
+	back := false
+	for i := 0; i < 100 && !back; i++ {
+		time.Sleep(time.Second)
+		back = len(h.processes()) > 0
+	}
+	t.Logf("PROBE: untouched task restarted after kill: %v", back)
+	powershell(t, "Start-ScheduledTask -TaskName '"+h.taskName+"'")
+	h.waitForAgent(nil)
 
 	for _, mode := range []string{"scheduled", "denied", "no manifest"} {
 		old := h.processes()

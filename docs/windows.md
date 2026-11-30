@@ -55,7 +55,9 @@ pass was accessible to local users and cannot be repaired; see
 arguments. A system agent that still runs as a scheduled task, from before the
 service, becomes a service and the task is removed. The restart is a one-shot
 scheduled task that needs nothing from the state directory. Where none can be
-registered, the agent is ended and its service or task starts it again.
+registered, a running service is ended and its manager starts it again. Task
+Scheduler would not, so a user agent, or one being migrated, is restarted by a
+detached process instead, and left alone with an error if that fails too.
 
 See [Update trust](operations.md#update-trust) for signed update checks and
 migration from older management scripts.
