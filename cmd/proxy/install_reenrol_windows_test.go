@@ -1,0 +1,795 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// These tests install the real agent for real: the service multissh-agent, the
+// scheduled tasks, %ProgramFiles%\multiSSH and %ProgramData%\multiSSH. They are
+// for a disposable machine with administrator rights, such as a CI runner, and
+// refuse to start where any of that already exists.
+type winHarness struct {
+	t                          *testing.T
+	scope, dir                 string
+	install, state, bin        string
+	dist, users                string
+	taskName, restartTask      string
+	server                     *httptest.Server
+	enroller                   *enroller
+	base                       []byte
+	build, proxies             string
+	manageBroken               bool
+	env                        []string
+	caKey                      ssh.PublicKey
+	restartRecord, installPath string
+}
+
+func powershell(t *testing.T, command string) string {
+	t.Helper()
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+	cmd.Env = append(os.Environ(), "PSModulePath=")
+	cmd.WaitDelay = 10 * time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Logf("%s: %v\n%s", command, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func newWinHarness(t *testing.T, scope string) *winHarness {
+	t.Helper()
+	if os.Getenv("MULTISSH_TEST_WINDOWS_INSTALL") != "1" {
+		t.Skip("MULTISSH_TEST_WINDOWS_INSTALL is not set")
+	}
+	dir := t.TempDir()
+	h := &winHarness{t: t, scope: scope, dir: dir, dist: filepath.Join(dir, "dist"),
+		users: filepath.Join(dir, "users"), restartRecord: filepath.Join(dir, "record"),
+		installPath: filepath.Join(dir, "install.ps1"), env: append(os.Environ(), "PSModulePath=")}
+	if scope == "system" {
+		h.install = filepath.Join(os.Getenv("ProgramFiles"), "multiSSH")
+		h.state = filepath.Join(os.Getenv("ProgramData"), "multiSSH")
+		h.taskName, h.restartTask = "multiSSH agent", "multiSSH agent restart"
+	} else {
+		h.install = filepath.Join(dir, "local", "multiSSH")
+		h.state = filepath.Join(h.install, "state")
+		h.env = append(h.env, "LOCALAPPDATA="+filepath.Join(dir, "local"))
+		user := os.Getenv("USERNAME")
+		h.taskName, h.restartTask = "multiSSH agent ("+user+")", "multiSSH agent restart ("+user+")"
+	}
+	h.bin = filepath.Join(h.install, "multissh-agent.exe")
+	for _, path := range []string{h.install, h.state} {
+		if _, err := os.Lstat(path); err == nil {
+			t.Fatalf("refusing to touch an existing %s", path)
+		}
+	}
+	if h.serviceArgs() != "" || h.hasTask(h.taskName) {
+		t.Fatal("refusing to touch an existing agent")
+	}
+	if err := os.Mkdir(h.dist, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	agent := filepath.Join(dir, "agent.exe")
+	if out, err := exec.Command("go", "build", "-ldflags", "-s -w -H windowsgui", "-o", agent, "../agent").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	var err error
+	if h.base, err = os.ReadFile(agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.users, ssh.MarshalAuthorizedKey(newTestKey(t).PublicKey()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := openRevocations(filepath.Join(dir, "revoked_keys"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw, err := newPassword("fixture", "fixture", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := newTestKey(t)
+	h.caKey = ca.PublicKey()
+	h.enroller = &enroller{ca: ca, usersFile: h.users, limit: newLimiter(time.Minute, 1000), revoked: revoked}
+	h.enroller.passwords.Store(&[]password{pw})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/enroll", h.enroller.handle)
+	mux.HandleFunc("/dist/", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, filepath.Join(h.dist, "windows-amd64"))
+	})
+	mux.HandleFunc("/install.ps1", func(w http.ResponseWriter, r *http.Request) {
+		if h.manageBroken {
+			http.Error(w, "gone", http.StatusNotFound)
+			return
+		}
+		http.ServeFile(w, r, h.installPath)
+	})
+	h.server = httptest.NewServer(mux)
+	t.Cleanup(h.server.Close)
+	t.Cleanup(h.cleanup)
+	h.publish("first")
+	return h
+}
+
+// cleanup does not rely on what is under test, and kills nothing but agents of
+// this install.
+func (h *winHarness) cleanup() {
+	h.t.Helper()
+	if h.t.Failed() {
+		log, _ := os.ReadFile(filepath.Join(h.state, "agent.log"))
+		h.t.Logf("service %q, tasks %s\nprocesses %+v\nagent.log:\n%s", h.serviceArgs(),
+			powershell(h.t, "Get-ScheduledTask -TaskName 'multiSSH*' | Get-ScheduledTaskInfo | Out-String"), h.processes(), log)
+	}
+	powershell(h.t, fmt.Sprintf("foreach ($n in '%s', '%s') { Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue }; exit 0", h.restartTask, h.taskName))
+	if h.scope == "system" {
+		exec.Command("sc.exe", "stop", "multissh-agent").Run()
+		exec.Command("sc.exe", "delete", "multissh-agent").Run()
+	}
+	for deadline := time.Now().Add(30 * time.Second); len(h.processes()) > 0 && time.Now().Before(deadline); {
+		for _, p := range h.processes() {
+			exec.Command("taskkill.exe", "/F", "/PID", fmt.Sprint(p.ProcessId)).Run()
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	exec.Command("cmd.exe", "/c", "rmdir", h.state).Run() // a junction, if it is one
+	os.RemoveAll(h.state)
+	os.RemoveAll(h.install)
+}
+
+// publish puts a build on the proxy, and with it new arguments for the agent.
+func (h *winHarness) publish(build string) {
+	h.t.Helper()
+	h.build, h.proxies = build, "ws://127.0.0.1:1/"+build
+	image := append(bytes.Clone(h.base), build...)
+	if err := os.WriteFile(filepath.Join(h.dist, "windows-amd64"), image, 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	h.render("")
+}
+
+// render writes the installer, with definitions replaced by those in override.
+func (h *winHarness) render(override string) {
+	h.t.Helper()
+	script := installPowerShell(newDistributor(h.dist), h.caKey, h.server.URL, []string{h.proxies}, true)
+	const scope = "# ------------------------------------------------------------- scope"
+	functions, body, ok := strings.Cut(script, scope)
+	if !ok {
+		h.t.Fatal("installer scope section missing")
+	}
+	if err := os.WriteFile(h.installPath, []byte(functions+override+"\n"+scope+body), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// denyScheduling makes the one-shot task fail to register, as it does in some
+// sessions, and records what every file and definition was at that moment.
+func (h *winHarness) denyScheduling() {
+	h.render(fmt.Sprintf("function Try-ScheduleRestart { & { %s } | Set-Content -LiteralPath '%s'; return $false }", h.snapshotCommand(), h.restartRecord))
+}
+
+func (h *winHarness) snapshotCommand() string {
+	return fmt.Sprintf(`foreach ($f in '%s', '%s\manifest.json', '%s\agent_host_key', '%s\agent_host_key-cert.pub', '%s\proxy_ca.pub', '%s\agent_authorized_keys', '%s\manage.ps1') { (Get-FileHash -LiteralPath $f).Hash }
+(Get-CimInstance Win32_Service -Filter "Name = 'multissh-agent'").PathName
+Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue | ForEach-Object { $_.Actions[0].Arguments }`,
+		h.bin, h.state, h.state, h.state, h.state, h.state, h.state, h.taskName)
+}
+
+func (h *winHarness) checkOrder() {
+	h.t.Helper()
+	then, err := os.ReadFile(h.restartRecord)
+	if err != nil {
+		h.t.Fatalf("no restart was attempted: %v", err)
+	}
+	clean := func(s string) string { return strings.Join(strings.Fields(s), "\n") }
+	if now := powershell(h.t, h.snapshotCommand()); clean(string(then)) != clean(now) {
+		h.t.Errorf("something was written after the restart began\nthen: %s\nnow: %s", then, now)
+	}
+}
+
+func (h *winHarness) run(args ...string) (string, error) {
+	h.t.Helper()
+	cmd := exec.Command("powershell.exe", append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-File", h.installPath, "-Scope", h.scope, "-Yes"}, args...)...)
+	cmd.Env = h.env
+	cmd.WaitDelay = 10 * time.Second
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func (h *winHarness) mustRun(want string, args ...string) string {
+	h.t.Helper()
+	out, err := h.run(args...)
+	// Host output is wrapped at the console's width.
+	flat := strings.Join(strings.Fields(out), " ")
+	if err != nil || !strings.Contains(flat, want) {
+		h.t.Fatalf("%v: wanted %q, got %v\n%s", args, want, err, out)
+	}
+	return flat
+}
+
+func (h *winHarness) mustRefuse(want string, args ...string) string {
+	h.t.Helper()
+	out, err := h.run(args...)
+	flat := strings.Join(strings.Fields(out), " ")
+	if err == nil || !strings.Contains(flat, want) {
+		h.t.Fatalf("%v: wanted a refusal with %q, got %v\n%s", args, want, err, out)
+	}
+	return flat
+}
+
+func (h *winHarness) freshInstall() {
+	h.t.Helper()
+	h.mustRun("installed and running", "-Name", "fixture", "-Password", "fixture")
+	h.waitForAgent(nil)
+}
+
+type winProcess struct {
+	ProcessId, ParentProcessId  int
+	CommandLine, ExecutablePath string
+}
+
+// processes lists the agents of this install, under any name of the binary.
+func (h *winHarness) processes() []winProcess {
+	h.t.Helper()
+	out := powershell(h.t, "@(Get-CimInstance Win32_Process -Filter \"Name LIKE 'multissh-agent%'\" | Select-Object ProcessId, ParentProcessId, CommandLine, ExecutablePath) | ConvertTo-Json -Compress")
+	if out == "" {
+		return nil
+	}
+	if !strings.HasPrefix(out, "[") {
+		out = "[" + out + "]"
+	}
+	var all, ours []winProcess
+	if err := json.Unmarshal([]byte(out), &all); err != nil {
+		h.t.Fatalf("%v: %s", err, out)
+	}
+	for _, p := range all {
+		if strings.HasPrefix(strings.ToLower(p.ExecutablePath), strings.ToLower(h.install)) ||
+			strings.Contains(strings.ToLower(p.CommandLine), strings.ToLower(h.state)) {
+			ours = append(ours, p)
+		}
+	}
+	return ours
+}
+
+func (h *winHarness) serviceArgs() string {
+	return powershell(h.t, `(Get-CimInstance Win32_Service -Filter "Name = 'multissh-agent'").PathName`)
+}
+
+func (h *winHarness) hasTask(name string) bool {
+	return powershell(h.t, "if (Get-ScheduledTask -TaskName '"+name+"' -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }") == "yes"
+}
+
+// waitForAgent waits until the agent consists of one supervisor and its worker,
+// none of them among old, and checks image and arguments of both.
+func (h *winHarness) waitForAgent(old []winProcess) []winProcess {
+	h.t.Helper()
+	var now []winProcess
+	ok := func() bool {
+		now = h.processes()
+		for _, p := range now {
+			for _, o := range old {
+				if p.ProcessId == o.ProcessId {
+					return false
+				}
+			}
+			if !strings.Contains(p.CommandLine, "-proxy "+h.proxies+" ") || !strings.EqualFold(p.ExecutablePath, h.bin) {
+				return false
+			}
+		}
+		return len(now) == 2 && (now[0].ParentProcessId == now[1].ProcessId || now[1].ParentProcessId == now[0].ProcessId)
+	}
+	for deadline := time.Now().Add(3 * time.Minute); !ok(); time.Sleep(time.Second) {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("no single agent with -proxy %s; was %+v, is %+v", h.proxies, old, now)
+		}
+	}
+	// Still there a while later: not about to be joined by a second one.
+	time.Sleep(3 * time.Second)
+	if !ok() {
+		h.t.Fatalf("the agent did not last: %+v", now)
+	}
+	image, err := os.ReadFile(h.bin)
+	if err != nil || !bytes.HasSuffix(image, []byte(h.build)) {
+		h.t.Fatalf("%s is not build %q (%v)", h.bin, h.build, err)
+	}
+	return now
+}
+
+func (h *winHarness) key() string {
+	data, err := os.ReadFile(filepath.Join(h.state, "agent_host_key"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (h *winHarness) waitForNoTask(name string) {
+	h.t.Helper()
+	for deadline := time.Now().Add(time.Minute); h.hasTask(name); time.Sleep(time.Second) {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("leftover scheduled task %q", name)
+		}
+	}
+}
+
+func TestWindowsReenrolService(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	key := h.key()
+
+	for _, mode := range []string{"scheduled", "denied"} {
+		old := h.processes()
+		h.publish("service-" + mode)
+		if mode == "scheduled" {
+			// The restart must not depend on the saved copy: an old one that
+			// does nothing useful, and no new one to be had.
+			h.manageBroken = true
+			if err := os.WriteFile(filepath.Join(h.state, "manage.ps1"), []byte("exit 1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			h.manageBroken = false
+			h.denyScheduling()
+		}
+		out := h.mustRun("installed; restarting the running agent", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
+		if strings.Contains(out, "could not schedule") != (mode == "denied") {
+			t.Errorf("%s: unexpected restart path\n%s", mode, out)
+		}
+		h.waitForAgent(old)
+		if !strings.Contains(h.serviceArgs(), h.proxies) {
+			t.Errorf("%s: service command line is %s", mode, h.serviceArgs())
+		}
+		if mode == "denied" {
+			h.checkOrder()
+		}
+		h.waitForNoTask(h.restartTask)
+	}
+	if h.key() != key {
+		t.Error("the host key changed")
+	}
+
+	// An agent whose manifest is gone is covered by the state check in this
+	// scope: it refuses, and leaves the agent alone.
+	old := h.processes()
+	if err := os.Remove(filepath.Join(h.state, "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	h.mustRefuse("without an install manifest", "-Name", "fixture", "-Password", "fixture")
+	if now := h.processes(); len(now) != 2 || now[0] != old[0] || now[1] != old[1] {
+		t.Errorf("the refused install touched the agent: %+v, was %+v", now, old)
+	}
+}
+
+// A system agent from before the service: a task as SYSTEM, and no service.
+func TestWindowsReenrolMigratesOldTask(t *testing.T) {
+	for _, mode := range []string{"scheduled", "denied"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newWinHarness(t, "system")
+			h.freshInstall()
+			service := h.serviceArgs()
+			args, ok := strings.CutPrefix(service, `"`+h.bin+`" `)
+			if !ok {
+				t.Fatalf("service command line %s", service)
+			}
+			powershell(t, fmt.Sprintf(`Stop-Service multissh-agent; sc.exe delete multissh-agent | Out-Null
+$a = New-ScheduledTaskAction -Execute '%s' -Argument '%s'
+$p = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName '%s' -Action $a -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $p | Out-Null
+Start-ScheduledTask -TaskName '%s'`, h.bin, args, h.taskName, h.taskName))
+			old := h.waitForAgent(nil)
+
+			h.publish("migrated")
+			if mode == "denied" {
+				h.denyScheduling()
+			}
+			h.mustRun("installed; restarting the running agent", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
+			h.waitForAgent(old)
+			if h.hasTask(h.taskName) {
+				t.Error("the old task is still registered")
+			}
+			if got := powershell(t, "(Get-Service multissh-agent).Status"); got != "Running" {
+				t.Errorf("the service is %s", got)
+			}
+			if mode == "denied" {
+				h.checkOrder()
+			}
+			h.waitForNoTask(h.restartTask)
+		})
+	}
+}
+
+func TestWindowsReenrolUserTask(t *testing.T) {
+	h := newWinHarness(t, "user")
+	out, err := h.run("-Name", "fixture", "-Password", "fixture")
+	if err != nil || !strings.Contains(out, "installed and running") {
+		t.Fatalf("install: %v\n%s", err, out)
+	}
+	// A task with an interactive token needs its user to be logged on.
+	for deadline := time.Now().Add(20 * time.Second); len(h.processes()) == 0; time.Sleep(time.Second) {
+		if time.Now().After(deadline) {
+			t.Skipf("NOT TESTED: this machine does not run interactive tasks: %s",
+				powershell(t, "Get-ScheduledTask -TaskName '"+h.taskName+"' | Get-ScheduledTaskInfo | Out-String"))
+		}
+	}
+	h.waitForAgent(nil)
+	key := h.key()
+
+	for _, mode := range []string{"scheduled", "denied", "no manifest"} {
+		old := h.processes()
+		h.publish("user-" + strings.ReplaceAll(mode, " ", "-"))
+		args := []string{"-Reenroll", "-Name", "fixture", "-Password", "fixture"}
+		switch mode {
+		case "denied":
+			h.denyScheduling()
+		case "no manifest":
+			if err := os.Remove(filepath.Join(h.state, "manifest.json")); err != nil {
+				t.Fatal(err)
+			}
+			args = args[1:]
+		}
+		h.mustRun("installed; restarting the running agent", args...)
+		h.waitForAgent(old)
+		if mode == "denied" {
+			h.checkOrder()
+		}
+		h.waitForNoTask(h.restartTask)
+	}
+	if h.key() != key {
+		t.Error("the host key changed")
+	}
+	h.mustRun("removed.", "-Uninstall")
+	if h.hasTask(h.taskName) || len(h.processes()) > 0 {
+		t.Error("the agent outlived its uninstall")
+	}
+	if _, err := os.Lstat(h.install); err == nil {
+		t.Errorf("%s is still there", h.install)
+	}
+}
+
+func mustCommand(t *testing.T, name string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v: %v\n%s", name, args, err, out)
+	}
+	return string(out)
+}
+
+func junction(t *testing.T, link, target string) {
+	t.Helper()
+	mustCommand(t, "cmd.exe", "/c", "mklink", "/J", link, target)
+}
+
+// victim is a directory that must survive, contents and permissions alike.
+type victim struct{ dir, file, acl string }
+
+func newVictim(t *testing.T) victim {
+	t.Helper()
+	v := victim{dir: filepath.Join(t.TempDir(), "victim")}
+	if err := os.MkdirAll(filepath.Join(v.dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	v.file = filepath.Join(v.dir, "sub", "file")
+	if err := os.WriteFile(v.file, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v.acl = mustCommand(t, "icacls.exe", v.dir, "/T")
+	return v
+}
+
+func (v victim) check(t *testing.T) {
+	t.Helper()
+	if data, err := os.ReadFile(v.file); err != nil || string(data) != "keep" {
+		t.Errorf("the target of a link did not survive: %q, %v", data, err)
+	}
+	if now := mustCommand(t, "icacls.exe", v.dir, "/T"); now != v.acl {
+		t.Errorf("the permissions of a link's target changed from\n%s\nto\n%s", v.acl, now)
+	}
+}
+
+func (h *winHarness) mustBeGone() {
+	h.t.Helper()
+	for _, path := range []string{h.state, h.install} {
+		if _, err := os.Lstat(path); err == nil {
+			h.t.Errorf("%s is still there", path)
+		}
+	}
+	if s := h.serviceArgs(); s != "" {
+		h.t.Errorf("the service is still there: %s", s)
+	}
+	if h.hasTask(h.taskName) || h.hasTask(h.restartTask) {
+		h.t.Error("a scheduled task is still there")
+	}
+	if p := h.processes(); len(p) > 0 {
+		h.t.Errorf("still running: %+v", p)
+	}
+}
+
+// The state of a system agent as an older installer left it: with the ACL
+// inherited from %ProgramData%, and whatever a local user made of it since.
+func TestWindowsUntrustedSystemState(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	key := h.key()
+	mustCommand(t, "icacls.exe", h.state, "/reset", "/T", "/C", "/Q")
+	inherited := mustCommand(t, "icacls.exe", h.state)
+	if !strings.Contains(inherited, `BUILTIN\Users:`) || !strings.Contains(inherited, "(I)") {
+		t.Fatalf("not the ACL of an old install:\n%s", inherited)
+	}
+
+	// A manifest that names things of somebody else's.
+	other := newVictim(t)
+	manifest, err := json.Marshal(map[string]string{
+		"scope": "system", "binary": other.file, "state": other.dir, "args": "-fixture", "version": "x",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.state, "manifest.json"), manifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Links of every kind, a directory nobody is let into, a read-only file.
+	linked := newVictim(t)
+	deep := filepath.Join(h.state, "deep", "er")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	junction(t, filepath.Join(h.state, "junction"), linked.dir)
+	junction(t, filepath.Join(deep, "junction"), linked.dir)
+	junction(t, filepath.Join(h.state, "dangling"), filepath.Join(linked.dir, "nothing"))
+	mustCommand(t, "cmd.exe", "/c", "mklink", filepath.Join(h.state, "symlink"), linked.file)
+	mustCommand(t, "cmd.exe", "/c", "mklink", "/D", filepath.Join(deep, "symlink"), linked.dir)
+	if err := os.Link(linked.file, filepath.Join(h.state, "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	readonly := filepath.Join(deep, "readonly")
+	if err := os.WriteFile(readonly, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	locked := filepath.Join(h.state, "locked")
+	if err := os.MkdirAll(filepath.Join(locked, "inside"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mustCommand(t, "icacls.exe", locked, "/deny", "*S-1-1-0:(OI)(CI)F")
+
+	running := h.processes()
+	h.publish("second")
+	for _, args := range [][]string{{"-Reenroll"}, {"-Update"}, {"-Rollback"}, {"-StartOnly"}, {}} {
+		out := h.mustRefuse("refusing system state with an untrusted", append(args, "-Name", "fixture", "-Password", "fixture")...)
+		for _, want := range []string{"host key must be treated as exposed", "-Uninstall -Scope system",
+			h.server.URL + "/install.ps1", "Do not run anything from"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v: the refusal does not say %q\n%s", args, want, out)
+			}
+		}
+		if regexp.MustCompile(`-File\s|Get-Content`).MatchString(out) {
+			t.Errorf("%v: the refusal names a command that runs a file\n%s", args, out)
+		}
+	}
+	if now := h.processes(); len(now) != 2 || now[0] != running[0] || now[1] != running[1] {
+		t.Errorf("a refused run touched the agent: %+v, was %+v", now, running)
+	}
+	if now := mustCommand(t, "icacls.exe", h.state); now != inherited || h.key() != key {
+		t.Error("a refused run changed the state")
+	}
+
+	out := h.mustRun("removed.", "-Uninstall")
+	if strings.Contains(out, other.dir) {
+		t.Errorf("the uninstall read the manifest:\n%s", out)
+	}
+	h.mustBeGone()
+	other.check(t)
+	linked.check(t)
+
+	h.freshInstall()
+	if h.key() == key {
+		t.Error("the fresh install has the exposed host key")
+	}
+	if acl := mustCommand(t, "icacls.exe", h.state); strings.Contains(acl, `BUILTIN\Users`) {
+		t.Errorf("the fresh install's state:\n%s", acl)
+	}
+	h.mustRun("removed.", "-Uninstall")
+	h.mustBeGone()
+	h.mustRefuse("nothing installed here", "-Uninstall")
+}
+
+func TestWindowsUninstallStateIsJunction(t *testing.T) {
+	h := newWinHarness(t, "system")
+	target := newVictim(t)
+	// Everything an install needs is there, behind the junction.
+	if err := os.WriteFile(filepath.Join(target.dir, "manifest.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target.acl = mustCommand(t, "icacls.exe", target.dir, "/T")
+	junction(t, h.state, target.dir)
+	for _, args := range [][]string{{}, {"-Reenroll"}, {"-Update"}} {
+		h.mustRefuse("refusing", append(args, "-Name", "fixture", "-Password", "fixture")...)
+	}
+	h.mustRun("removed.", "-Uninstall")
+	h.mustBeGone()
+	target.check(t)
+	h.freshInstall()
+	h.mustRun("removed.", "-Uninstall")
+}
+
+// A state directory somebody put there before any install.
+func TestWindowsUninstallPrecreatedState(t *testing.T) {
+	h := newWinHarness(t, "system")
+	if err := os.Mkdir(h.state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	planted := filepath.Join(h.state, "agent_host_key")
+	if err := os.WriteFile(planted, []byte("planted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustCommand(t, "icacls.exe", h.state, "/setowner", "*S-1-5-32-545")
+	for _, args := range [][]string{{}, {"-Reenroll"}} {
+		h.mustRefuse("refusing existing system state without an install manifest", append(args, "-Name", "fixture", "-Password", "fixture")...)
+	}
+	h.mustRun("removed.", "-Uninstall")
+	h.mustBeGone()
+	h.freshInstall()
+	if data, _ := os.ReadFile(planted); string(data) == "planted" {
+		t.Error("the fresh install uses the planted key")
+	}
+}
+
+func TestWindowsUninstallReportsFailure(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	// Open without FILE_SHARE_DELETE, as Go opens files.
+	held, err := os.Create(filepath.Join(h.state, "held"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	out := h.mustRefuse("the uninstall is incomplete", "-Uninstall")
+	if strings.Contains(out, "removed.") || !strings.Contains(out, filepath.Join(h.state, "held")) {
+		t.Errorf("a failed uninstall is not reported as one:\n%s", out)
+	}
+	held.Close()
+	h.mustRun("removed.", "-Uninstall")
+	h.mustBeGone()
+}
+
+// Directories below the state are exchanged for junctions, as fast as it goes,
+// while it is being deleted. Whether the deletion gets to its end is open; that
+// it stays inside is not.
+func TestWindowsUninstallRacingJunctions(t *testing.T) {
+	h := newWinHarness(t, "system")
+	target := newVictim(t)
+	names := make([]string, 8)
+	for i := range names {
+		names[i] = filepath.Join(h.state, fmt.Sprintf("swap%d", i))
+	}
+	if err := os.MkdirAll(h.state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var stop atomic.Bool
+	done := make(chan int)
+	go func() {
+		swaps := 0
+		for !stop.Load() {
+			for _, name := range names {
+				// The same names as in the target, so that a path resolved
+				// through the junction meets something to delete.
+				os.MkdirAll(filepath.Join(name, "sub"), 0o700)
+				os.WriteFile(filepath.Join(name, "sub", "file"), nil, 0o600)
+				os.RemoveAll(name)
+				if exec.Command("cmd.exe", "/c", "mklink", "/J", name, target.dir).Run() == nil {
+					swaps++
+				}
+				os.Remove(name)
+			}
+		}
+		done <- swaps
+	}()
+	for range 3 {
+		out, err := h.run("-Uninstall")
+		t.Logf("uninstall: %v\n%s", err, out)
+		target.check(t)
+	}
+	stop.Store(true)
+	t.Logf("%d swaps", <-done)
+	target.check(t)
+}
+
+// An agent's session cannot uninstall the system agent: stopping it would end
+// the uninstall. For a user agent the keys are gone by then. The agent here is
+// the test binary, running the installer as a child.
+func TestWindowsUninstallInsideAgentProcess(t *testing.T) {
+	if os.Getenv("MULTISSH_TEST_INSIDE") == "" {
+		return
+	}
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-File", os.Getenv("MULTISSH_TEST_INSIDE"), "-Scope", os.Getenv("MULTISSH_TEST_SCOPE"), "-Uninstall", "-Yes")
+	out, err := os.Create(os.Getenv("MULTISSH_TEST_OUTPUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Run(); err != nil {
+		os.Exit(7)
+	}
+	os.Exit(0)
+}
+
+func TestWindowsUninstallInsideAgent(t *testing.T) {
+	if os.Getenv("MULTISSH_TEST_WINDOWS_INSTALL") != "1" {
+		t.Skip("MULTISSH_TEST_WINDOWS_INSTALL is not set")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{"system", "user"} {
+		t.Run(scope, func(t *testing.T) {
+			dir := t.TempDir()
+			install, state := filepath.Join(dir, "multiSSH"), filepath.Join(dir, "multiSSH", "state")
+			if scope == "system" {
+				install, state = filepath.Join(dir, "programs", "multiSSH"), filepath.Join(dir, "multiSSH")
+			}
+			for _, d := range []string{install, state} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bin, key := filepath.Join(install, "multissh-agent.exe"), filepath.Join(state, "agent_host_key")
+			installer, output := filepath.Join(dir, "install.ps1"), filepath.Join(dir, "output")
+			script := strings.Replace(powershellInstaller(t), "$env:ProgramFiles", "'"+filepath.Join(dir, "programs")+"'", 1)
+			for path, data := range map[string][]byte{bin: image, key: []byte("key"), installer: []byte(script)} {
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			agent := exec.Command(bin, "-test.run=^TestWindowsUninstallInsideAgentProcess$")
+			agent.Env = append(os.Environ(), "PSModulePath=", "ProgramData="+dir, "LOCALAPPDATA="+dir,
+				"MULTISSH_TEST_INSIDE="+installer, "MULTISSH_TEST_SCOPE="+scope, "MULTISSH_TEST_OUTPUT="+output)
+			agent.WaitDelay = 10 * time.Second
+			if err := agent.Start(); err != nil {
+				t.Fatal(err)
+			}
+			err := agent.Wait()
+			raw, _ := os.ReadFile(output)
+			out := strings.Join(strings.Fields(string(raw)), " ")
+			_, gone := os.Stat(key)
+			if scope == "system" {
+				if agent.ProcessState.ExitCode() != 7 || !strings.Contains(out, "session of the agent it would remove") || gone != nil {
+					t.Errorf("%v, key %v\n%s", err, gone, raw)
+				}
+				return
+			}
+			if agent.ProcessState.ExitCode() == 0 || !strings.Contains(out, "the keys are deleted") || gone == nil {
+				t.Errorf("%v, key %v\n%s", err, gone, raw)
+			}
+			// The installer outlives the agent in this arrangement; let it.
+			for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(time.Second) {
+				if _, err := os.Stat(install); err != nil {
+					return
+				}
+			}
+			t.Errorf("%s is still there", install)
+		})
+	}
+}
