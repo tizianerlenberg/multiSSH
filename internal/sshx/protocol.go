@@ -82,14 +82,17 @@ const BuildIDLen = 12
 // actually running without an extra round trip and without the agent having to
 // be told at install time what it is. An empty build is omitted, which is what
 // an agent that could not read its own executable sends.
-func AgentVersion(build, platform string) string {
+//
+// The source revision and the architecture follow as a comment, after a space;
+// see revision.go for why they may not be further positional fields.
+func AgentVersion(build, platform, arch, revision string) string {
 	v := agentVersionPrefix + strconv.Itoa(ProtocolVersion)
 	if build != "" {
 		v += "_" + build
 		// Only after a build, so the fields stay positional. Anything that
 		// cannot say what it is is simply older.
 		if platform != "" {
-			v += "_" + platform
+			v += "_" + platform + revisionComment(arch, revision)
 		}
 	}
 	return v

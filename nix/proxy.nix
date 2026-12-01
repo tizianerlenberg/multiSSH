@@ -158,7 +158,7 @@ in
 
     sshHost = optStr ''
       How users reach the ssh listener, e.g. `proxy.example.com -p 2022`
-      (`-ssh-host`), shown on the landing page and by `ssh proxy find|config`.
+      (`-ssh-host`), shown on the landing page, in the listing and by `ssh proxy find|config`.
     '';
 
     dist = mkOption {

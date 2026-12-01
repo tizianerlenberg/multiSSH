@@ -250,23 +250,38 @@ func TestProxyInstallerCreatesTheUsersFileBeforeStarting(t *testing.T) {
 // The build state shown in the listing drives every update decision, so its
 // edge cases matter more than they look.
 func TestBuildState(t *testing.T) {
-	current := map[string]bool{"aaaaaaaaaaaa": true}
+	rev, other := strings.Repeat("a1", 20), strings.Repeat("b2", 20)
+	offer := served{
+		builds:    map[string]bool{"aaaaaaaaaaaa": true},
+		revisions: map[string]string{"linux-amd64": rev, "linux-arm64": other},
+	}
+	for _, c := range []struct {
+		name  string
+		offer served
+		t     target
+		want  string
+	}{
+		{"a served build", offer, target{Build: "aaaaaaaaaaaa"}, "current"},
+		{"an unserved build", offer, target{Build: "bbbbbbbbbbbb"}, "OUTDATED"},
+		// An agent predating build reporting is not behind, it is silent. Calling
+		// it outdated would send someone updating a machine that is already fine.
+		{"no build", offer, target{}, ""},
+		{"no build, whatever its revision", offer, target{Platform: "linux", Arch: "amd64", Revision: rev}, ""},
+		// With no builds on offer there is nothing to compare against, and marking
+		// every target outdated would be worse than saying nothing.
+		{"nothing served", served{}, target{Build: "aaaaaaaaaaaa"}, ""},
 
-	if got := buildState("aaaaaaaaaaaa", current, true); got != "current" {
-		t.Errorf("a served build reported as %q", got)
-	}
-	if got := buildState("bbbbbbbbbbbb", current, true); got != "OUTDATED" {
-		t.Errorf("an unserved build reported as %q", got)
-	}
-	// An agent predating build reporting is not behind, it is silent. Calling
-	// it outdated would send someone updating a machine that is already fine.
-	if got := buildState("", current, true); got != "" {
-		t.Errorf("an agent that sent no build reported as %q", got)
-	}
-	// With no builds on offer there is nothing to compare against, and marking
-	// every target outdated would be worse than saying nothing.
-	if got := buildState("aaaaaaaaaaaa", nil, false); got != "" {
-		t.Errorf("with no builds served, a target reported as %q", got)
+		{"same source", offer, target{Build: "bbbbbbbbbbbb", Platform: "linux", Arch: "amd64", Revision: rev}, "current (nix, a1a1a1a1a1a1)"},
+		{"both match", offer, target{Build: "aaaaaaaaaaaa", Platform: "linux", Arch: "amd64", Revision: rev}, "current"},
+		// Compared per platform: the arm64 build is from other source.
+		{"another platform's revision", offer, target{Build: "bbbbbbbbbbbb", Platform: "linux", Arch: "arm64", Revision: rev}, "OUTDATED"},
+		{"a platform not served", offer, target{Build: "bbbbbbbbbbbb", Platform: "darwin", Arch: "arm64", Revision: rev}, "OUTDATED"},
+		{"no platform", offer, target{Build: "bbbbbbbbbbbb", Revision: rev}, "OUTDATED"},
+		{"unstamped on both sides", served{builds: offer.builds}, target{Build: "bbbbbbbbbbbb", Platform: "linux", Arch: "amd64"}, "OUTDATED"},
+	} {
+		if got := c.offer.state(c.t); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 
@@ -535,6 +550,8 @@ func TestUpdateScriptParsesOnlyTheOnlineSection(t *testing.T) {
        host key  SHA256:/XmRlLQzuatMnjzd87t4qacwiU+MNBNBwdkce60vTz4
    laptop           laptop.eceqxx2be7uw           windows  v2 current
        host key  SHA256:5UuBiRDBot0w6K7hUdVKe+zL/OZXtJsuJFuXGvtpxLE
+   current          current.abcdefghijkl          linux    v2 current (nix, 0123456789ab)  password "a.b"
+       host key  SHA256:5UuBiRDBot0w6K7hUdVKe+zL/OZXtJsuJFuXGvtpxLE
 
  NOT CONNECTED (1)
 
@@ -542,7 +559,8 @@ func TestUpdateScriptParsesOnlyTheOnlineSection(t *testing.T) {
 
  CONNECT
 
-   ssh -J <thisproxy> user@workstation
+   ssh -J me@proxy.example.net:2022 workstation
+   to find others: ssh -p 2022 me@proxy.example.net find <term>, or config for ~/.ssh/config
 
    paste the host key above into it and ssh checks it for you.
    The same fingerprint is the handle for -revoke.
@@ -558,6 +576,8 @@ func TestUpdateScriptParsesOnlyTheOnlineSection(t *testing.T) {
 	want := []string{
 		"workstation.nth7qgghi7j7", "linux", "OUTDATED",
 		"laptop.eceqxx2be7uw", "windows", "current",
+		// Matched by revision only: for an update, as outdated as ever.
+		"current.abcdefghijkl", "linux", "OUTDATED",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("parsed %v, want %v", got, want)

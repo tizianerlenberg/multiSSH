@@ -167,7 +167,7 @@ func TestListingShowsTheAuthenticatedKey(t *testing.T) {
 			t.Errorf("row %+v, want fingerprint %s", row, want)
 		}
 	}
-	out := renderListing(list, nil, nil, false, time.Now(), time.Hour)
+	out := renderListing(list, nil, served{}, "me", knownAddr, time.Now(), time.Hour)
 	if !strings.Contains(out, "host key  SHA256:one") || strings.Contains(out, "identity") {
 		t.Errorf("listing:\n%s", out)
 	}

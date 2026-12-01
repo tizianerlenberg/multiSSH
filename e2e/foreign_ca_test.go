@@ -75,7 +75,7 @@ func TestAgentWithAForeignCAIsRefused(t *testing.T) {
 	conn, chans, reqs, err := ssh.NewClientConn(raw, f.wsAddr, &ssh.ClientConfig{
 		User:            canonical,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(certSigner)},
-		ClientVersion:   sshx.AgentVersion("deadbeefcafe", "linux"),
+		ClientVersion:   sshx.AgentVersion("deadbeefcafe", "linux", "", ""),
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // the proxy's identity is not what is under test
 		Timeout:         10 * time.Second,
 	})
@@ -143,7 +143,7 @@ func TestProxyHostCertificateIsNotAnAgentCredential(t *testing.T) {
 	conn, _, _, err := ssh.NewClientConn(raw, f.wsAddr, &ssh.ClientConfig{
 		User:            f.canonical, // any name at all: no principals means all of them
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(certSigner)},
-		ClientVersion:   sshx.AgentVersion("deadbeefcafe", "linux"),
+		ClientVersion:   sshx.AgentVersion("deadbeefcafe", "linux", "", ""),
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         10 * time.Second,
 	})

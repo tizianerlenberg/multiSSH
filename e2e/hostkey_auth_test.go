@@ -87,7 +87,7 @@ func TestOldAgentIsToldToReenrol(t *testing.T) {
 
 	// Speaking v2 with the old certificate fails too, at the check that the
 	// name commits to the key the agent signed in with.
-	if _, err := try(sshx.AgentVersion("0123456789ab", "linux")); err == nil {
+	if _, err := try(sshx.AgentVersion("0123456789ab", "linux", "", "")); err == nil {
 		t.Fatal("a certificate on a key other than the host key was admitted")
 	}
 	// The log arrives from another process, so give it a moment.

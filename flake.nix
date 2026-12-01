@@ -18,15 +18,19 @@
       ];
       forAll = f: lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
 
-      # The commit, so the version names what was built. The binaries do not
-      # embed it: the proxy and agent identify a build by the hash of the
-      # executable, as they do for every other build.
+      # The commit, so the version names what was built. The proxy and agent
+      # identify a build by the hash of the executable, as they do for every
+      # other build; the agent also reports the revision, for display.
       version = "0-${self.shortRev or self.dirtyShortRev or "unknown"}";
+
+      # Only a clean checkout has self.rev. A dirty or unknown tree reports no
+      # revision at all, never the one it was derived from.
+      revision = self.rev or null;
 
       packagesFor = pkgs: {
         agent = pkgs.callPackage ./nix/package.nix {
           component = "agent";
-          inherit version;
+          inherit version revision;
         };
         proxy = pkgs.callPackage ./nix/package.nix {
           component = "proxy";

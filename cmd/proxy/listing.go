@@ -11,7 +11,7 @@ import (
 // renderListing is what a plain `ssh proxy` prints, with terminal line endings.
 //
 // Within ONLINE and NOT CONNECTED, machines are grouped by trust class (see
-// origin.go): signed offline first, then enrolled with a password, then those
+// origin.go): signed by the operator first, then enrolled with a password, then those
 // whose certificate predates the marking. A group heading is indented and
 // lower case, and a row's origin tag is quoted, because deploy/update-agents.sh,
 // deploy/authorize.sh and deploy/forget.sh read these sections with awk: a
@@ -20,7 +20,7 @@ import (
 //
 // list and missing arrive ordered by class already (registry.listing and
 // notConnected), so grouping is a matter of noticing where the class changes.
-func renderListing(list []target, missing []sighting, current map[string]bool, knowBuilds bool, staleBefore time.Time, staleAfter time.Duration) string {
+func renderListing(list []target, missing []sighting, offer served, user string, addr proxyAddr, staleBefore time.Time, staleAfter time.Duration) string {
 	var b strings.Builder
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
 
@@ -64,7 +64,7 @@ func renderListing(list []target, missing []sighting, current map[string]bool, k
 				anyUnmarked = anyUnmarked || c == classUnmarked
 				w("\r\n   -- %s (%d)\r\n\r\n", classHeading(c), n[c])
 			}
-			state := buildState(t.Build, current, knowBuilds)
+			state := offer.state(t)
 			row := fmt.Sprintf("   %-*s  %-*s  %-*s  %s %s",
 				nameW, t.Friendly, canonW, t.Canonical,
 				platW, t.Platform, sshx.DescribeProtocol(t.Proto), state)
@@ -111,17 +111,24 @@ func renderListing(list []target, missing []sighting, current map[string]bool, k
 
 	if anyUnmarked {
 		w("\r\n   'origin not recorded': the certificate predates origin marking, so the\r\n")
-		w("   machine may have been signed offline or enrolled with a password.\r\n")
-		w("   Re-sign it with -sign to list it as signed offline.\r\n")
+		w("   machine may have been signed by the operator or enrolled with a password.\r\n")
+		w("   Re-sign it with -sign to list it as signed by the operator.\r\n")
 	}
 
 	if len(list) > 0 {
-		pick := list[0].Friendly
-		if pick == "" {
-			pick = list[0].Canonical
-		}
 		w("\r\n CONNECT\r\n\r\n")
-		w("   ssh -J <thisproxy> user@%s\r\n", pick)
+		// Any target will do as the example. entries has dropped whatever
+		// cannot be printed, so the name is safe in a command line.
+		if all := entries(list, nil); len(all) > 0 {
+			w("   %s\r\n", connectCommand(user, addr, all[0]))
+		}
+		w("   to find others: %s find <term>, or config for ~/.ssh/config\r\n", addr.sshCommand(user))
+		if notes := addrNotes(user, addr); notes != "" {
+			w("\r\n")
+			for _, line := range strings.Split(strings.TrimSuffix(notes, "\n"), "\n") {
+				w("   %s\r\n", line)
+			}
+		}
 		w("\r\n   The username is ignored. On first connect ssh shows the target's\r\n")
 		w("   host key fingerprint and offers a (yes/no/[fingerprint]) prompt --\r\n")
 		w("   paste the host key above into it and ssh checks it for you.\r\n")

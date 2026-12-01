@@ -65,6 +65,11 @@ type ptyProcess interface {
 // start at zero and retain any committed or attempted version on disk.
 var releaseVersion = "0"
 
+// Set by deploy/build.sh and the Nix package to the commit built from, as
+// sshx.RevisionFromStamp reads it; empty for a dirty or unknown tree. Display
+// only: nothing here or on the proxy decides anything by it.
+var sourceStamp = ""
+
 func main() {
 	var (
 		proxyAddr          = flag.String("proxy", "", "proxy websocket URL, e.g. wss://multissh.example.com/agent")
@@ -176,7 +181,7 @@ func main() {
 		// The identification string carries the protocol version, so a proxy
 		// too new for this agent can say so before authentication rather than
 		// failing in some later, less legible way.
-		ClientVersion:   sshx.AgentVersion(ownBuildID(), runtime.GOOS),
+		ClientVersion:   sshx.AgentVersion(ownBuildID(), runtime.GOOS, runtime.GOARCH, sshx.RevisionFromStamp(sourceStamp)),
 		HostKeyCallback: hostKeyCB,
 		// Whatever the proxy refuses us for, it says here. Without this the
 		// message would be discarded and the operator would see only that

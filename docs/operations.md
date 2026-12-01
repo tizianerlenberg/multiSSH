@@ -142,7 +142,7 @@ anything to back up. A revoked host key is refused at `/enroll` too, rather
 than being handed a certificate that would then fail forever at connect time.
 
 Every certificate `/enroll` issues names the password it was issued with, and
-`ssh proxy` lists those machines apart from the ones you signed offline (see
+`ssh proxy` lists those machines apart from the ones you signed yourself (see
 [Two trust classes](security.md#two-trust-classes)). Give passwords names that
 say who or what they are for: the name is what the listing shows. Characters
 other than letters, digits, `.`, `_` and `-` are replaced with `_` in the
@@ -154,7 +154,7 @@ certificate.
 multissh-proxy ... -disable-enrol
 ```
 
-When every machine is signed offline (`-sign`), `/enroll` — the only endpoint
+When every machine is signed by the operator (`-sign`), `/enroll` — the only endpoint
 reachable without a key — need not exist. With `-disable-enrol` it answers
 `403` saying enrolment is switched off, without reading the password file or
 running a single password check; the page at `/` drops the install commands,
@@ -254,7 +254,7 @@ fixes with a higher version.
 
 
 ```bash
-sh deploy/update-agents.sh multissh          # every target reported OUTDATED
+sh deploy/update-agents.sh multissh          # every target whose hash does not match
 sh deploy/update-agents.sh multissh laptop   # just this one
 sh deploy/update-agents.sh multissh --stop   # stop at the first failure
 sh deploy/update-agents.sh multissh --yes    # do not ask about Windows
@@ -283,6 +283,24 @@ them. The agent hashes **its own executable** at startup and reports that, so
 what you see is the binary a machine is really running rather than what someone
 recorded at install time — the two drift apart the moment an update half
 finishes.
+
+An agent whose hash does not match, but which reports being built from the same
+commit as the proxy's own `dist` build for its platform, is shown as
+`current (nix, <rev>)` and is not counted as outdated by `/healthz`. That is
+what a [Nix build](#nixos) looks like: same source, another toolchain, another
+binary. `nix` is the usual reason and not a finding; any other build of that
+commit shows the same. `deploy/build.sh` stamps the commit into every agent,
+signed releases included, and leaves it out when the tree has changes or
+untracked files or is no checkout at all. The proxy reads the commit it compares
+with out of the files in `dist`, one per platform, when it starts and on
+`SIGHUP`. An agent or a `dist` build without a commit matches by hash only.
+
+The commit is the agent's own word and for display only
+([security](security.md#the-source-revision)). The sweep goes by the hash: it
+selects a target shown as `current (nix, <rev>)` like an `OUTDATED` one, and
+does not take that state as proof that an update worked. Use the
+`update-agents.sh` of this version or newer against a proxy that shows it: an
+older copy reads the word `current` and skips such a target.
 
 ## NixOS
 
@@ -398,9 +416,15 @@ What differs from an installed agent:
   runs the switch in a unit of its own, so a rebuild started over the agent
   still completes. Background jobs survive the restart (`KillMode=process`,
   as for sshd).
-- `ssh proxy` marks a Nix-built agent `OUTDATED` whenever the proxy also
-  serves agent builds: the build is identified by the hash of the executable,
-  and a Nix build is never byte-identical to the one in the proxy's `dist`.
+- `ssh proxy` marks a Nix-built agent `current (nix, <rev>)` when it was built
+  from the same commit as the proxy's `dist` build for that platform, and
+  `OUTDATED` otherwise, if the proxy serves agent builds at all. The hash cannot
+  say it: a Nix build is never byte-identical to the one in `dist`. For this the
+  agent must carry the commit, so **use the flake's package** (the module's
+  default, or `inputs.multissh.packages.<system>.agent`), from an input pinned
+  to a commit. A package of your own that calls `nix/package.nix` has to pass
+  `revision`. From a dirty or local `path:` input, which has no `self.rev`, the
+  agent reports no commit and shows as `OUTDATED`.
 
 ### The proxy
 
@@ -547,6 +571,9 @@ months ago, discovered during the emergency it was meant to cover.
 ```json
 {"status":"ok","connected":3,"known":5,"stale":1,"stale_after":"720h0m0s","outdated":1,"revoked":0,"protocol":1,"build":"a4e9348d8d24"}
 ```
+
+`outdated` counts what the listing shows as `OUTDATED`, so a machine shown as
+`current (nix, <rev>)` is not in it.
 
 It is **unauthenticated and deliberately anonymous** — counts only, no names and
 no fingerprints. It shares a public hostname with the installer, and which

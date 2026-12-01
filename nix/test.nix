@@ -8,6 +8,13 @@
 { self, pkgs }:
 
 let
+  agentPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.agent;
+  goarch = pkgs.stdenv.hostPlatform.go.GOARCH;
+
+  # A clean checkout is stamped with its commit; any other must not match.
+  expectedState =
+    if self ? rev then "current (nix, ${builtins.substring 0 12 self.rev})" else "OUTDATED";
+
   proxyPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.proxy;
 
   keys = pkgs.runCommand "multissh-test-keys" { nativeBuildInputs = [ pkgs.openssh ]; } ''
@@ -115,6 +122,12 @@ in
         proxy.succeed("systemctl reload multissh-proxy.service")
         assert proxy.succeed("systemctl show -p MainPID --value multissh-proxy.service").strip() == pid
         proxy.succeed(f"{login} true")
+
+    with subtest("an agent of the same source as the dist build, but another binary, is told apart by its revision"):
+        dist = "/var/lib/multissh/dist/linux-${goarch}"
+        proxy.succeed(f"cp ${agentPkg}/bin/multissh-agent {dist} && chmod 0644 {dist} && echo >> {dist}")
+        proxy.succeed("systemctl reload multissh-proxy.service")
+        proxy.wait_until_succeeds("ssh -T -n -p 2022 operator@localhost | grep -F 'v2 ${expectedState}'", timeout=30)
 
     with subtest("enrolment is off"):
         proxy.succeed("curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8080/enroll | grep -q 403")

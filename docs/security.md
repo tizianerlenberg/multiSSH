@@ -153,7 +153,7 @@ name, never access.
 A machine reaches the proxy's listing one of two ways, and they are not the
 same claim:
 
-- **signed offline** — `proxy -sign`, run by someone holding `proxy_ca_key`,
+- **signed by the operator** — `proxy -sign`, run by someone holding `proxy_ca_key`,
   for example from a configuration repository;
 - **enrolled with a password** — `/enroll`, the one endpoint reachable without
   a key, by anyone who knows an enrolment password.
@@ -170,7 +170,7 @@ signs, so an agent cannot choose it:
 
 | Issued by | Extension | Listed as |
 |---|---|---|
-| `-sign` | `signed-offline@multissh` (empty) | signed offline |
+| `-sign` | `signed-offline@multissh` (empty) | signed by the operator |
 | `/enroll` | `enrolled-by@multissh=password:<name>` | enrolled with a password |
 | either, before this marking existed | none | origin not recorded |
 
@@ -181,7 +181,8 @@ and no protocol version changes; the proxy remembers each machine's origin in
 
 **Certificates from before the marking are their own class, deliberately.**
 Until then `-sign` and `/enroll` issued byte-for-byte equivalent certificates,
-so nothing can tell them apart afterwards. Filing them as *signed offline* would
+so nothing can tell them apart afterwards. Filing them as *signed by the
+operator* would
 put any older password enrolment — including one made with a password that has
 since leaked — exactly where this is meant to stop it hiding. That is also why
 `-sign` now marks its certificates positively rather than relying on the
@@ -190,11 +191,27 @@ host key with `-sign` and replace `agent_host_key-cert.pub` on it; the host
 key, and so its name and revocation, are unchanged.
 
 `-disable-enrol` switches `/enroll` off entirely, for a proxy whose machines
-are all signed offline; see [Switching enrolment off](operations.md#switching-enrolment-off).
+are all signed by the operator; see [Switching enrolment off](operations.md#switching-enrolment-off).
 There is still no expiry for enrolled certificates: an expired certificate
 locks a machine out until someone re-enrols it on site, which is the situation
 this tool exists for. Stale entries show as `not seen in over …` and go with
 `-forget`; a machine you do not control goes with `-revoke`.
+
+### The source revision
+
+An agent reports the commit it was built from, so the listing can show an agent
+built by Nix from the proxy's own source as `current (nix, <rev>)` rather than
+`OUTDATED`. The revision is **self-reported and display only**. Nothing attests
+it, and nothing is decided by it: not whether an agent may register, not its
+name or trust class, not the protocol floor, not a self-update or a rollback,
+and not `deploy/update-agents.sh`, which goes by the hash. A lying agent can at
+most make its own row show the wrong word, and take itself out of the
+`outdated` count of `/healthz`. It could do that before, since the hash is
+self-reported too: neither says that a machine is healthy or honest.
+
+What is sent reaches the operator's terminal, so the proxy accepts exactly 40
+lowercase hex digits and drops anything else, prints 12 of them, and bounds the
+architecture sent along with it, which is compared and never printed.
 
 ### Recovering the proxy
 
@@ -330,8 +347,8 @@ The routing and identity boundaries:
   replaced
 - a certificate from `/enroll` names its password (sanitised) and one from
   `-sign` is marked offline; the listing, `find` and `config` group machines
-  by that origin, offline-signed first, and a certificate without either is
-  listed as origin not recorded rather than as offline-signed; a malformed
+  by that origin, operator-signed first, and a certificate without either is
+  listed as origin not recorded rather than as operator-signed; a malformed
   origin cannot reach the generated config, and the deploy scripts still parse
   the grouped listing
 - `/enroll` accepts an omitted platform or one of the supported build
@@ -388,6 +405,10 @@ The operational properties:
 - fresh system installs refuse state left without an install manifest before
   using its files. Windows also checks existing system state ownership and ACLs
   before using its manifest
+- an agent's source revision is taken only as 40 hex digits and changes nothing
+  about whether it may register; `update-agents.sh` selects and judges a target
+  matched only by revision by its hash. New agents run on the proxy from before
+  the revision, and old agents on this one, as the binaries of that commit
 - `/healthz` reports without naming a single target
 - a withdrawn enrolment password stops working on reload, and a corrupt
   password file leaves the previous set in force rather than disabling enrolment
