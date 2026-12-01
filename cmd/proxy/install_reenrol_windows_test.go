@@ -631,36 +631,38 @@ func TestWindowsReenrolStartFails(t *testing.T) {
 }
 
 // Two re-enrolments whose restarts overlap. The first is held after its first
-// look at the agent it started, or in the middle of stopping the old one; it is
-// let go as soon as the second is registered but not started, or is running.
+// look at the agent it started, until the second is registered but not started,
+// or is running. Or it is held before it starts anything, until the second
+// installer, which found no agent, is about to write its definition.
 func TestWindowsReenrolOverlapping(t *testing.T) {
-	for _, when := range []string{"second registered", "second running", "both stopping"} {
+	for _, when := range []string{"second registered", "second running", "first starting"} {
 		t.Run(when, func(t *testing.T) {
 			h := newWinHarness(t, "system")
 			h.freshInstall()
 			held, gate := filepath.Join(h.dir, "held"), filepath.Join(h.dir, "gate")
 			h.publish("overlap-first")
-			// Only the sleeps of the phase in question are held. With Stop-Service
-			// there would be nothing left to wait for while stopping.
-			phase, extra := "Seconds", ""
-			if when == "both stopping" {
-				phase, extra = "Milliseconds", "function Stop-Service {}\n"
+			hold := fmt.Sprintf(`Set-Content -LiteralPath '%s' -Value x
+for ($n = 0; $n -lt 900 -and -not (Test-Path -LiteralPath '%s'); $n++) { [Threading.Thread]::Sleep(100) }
+`, held, gate)
+			if when == "first starting" {
+				h.render(helperPrefix("function Start-Service($Name) {\n" + hold + "Microsoft.PowerShell.Management\\Start-Service -Name $Name }"))
+			} else {
+				h.render(helperPrefix("function Start-Sleep($Seconds, $Milliseconds) {\nif ($Seconds) {\n" + hold +
+					"[Threading.Thread]::Sleep(1000 * $Seconds) } else { [Threading.Thread]::Sleep($Milliseconds) }\n}"))
 			}
-			h.render(helperPrefix(extra + fmt.Sprintf(`function Start-Sleep($Seconds, $Milliseconds) {
-    if ($%s) {
-        Set-Content -LiteralPath '%s' -Value x
-        for ($n = 0; $n -lt 900 -and -not (Test-Path -LiteralPath '%s'); $n++) { [Threading.Thread]::Sleep(100) }
-    }
-    if ($Seconds) { [Threading.Thread]::Sleep(1000 * $Seconds) } else { [Threading.Thread]::Sleep($Milliseconds) }
-}`, phase, held, gate)))
 			h.mustRun("the agent will restart in a few seconds", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
 			waitFor(t, "the first restart to be held", 2*time.Minute, func() bool { _, err := os.Stat(held); return err == nil })
 
 			h.publish("overlap-second")
 			open := fmt.Sprintf("Set-Content -LiteralPath '%s' -Value x", gate)
-			if when == "second registered" {
+			switch when {
+			case "first starting":
+				h.render("$realSet = ${function:Set-AgentDefinition}\nfunction Set-AgentDefinition($a) {\n" + open +
+					"\nfor ($n = 0; $n -lt 600 -and (Get-Service multissh-agent).Status -ne 'Running'; $n++) { Start-Sleep -Milliseconds 100 }\n" +
+					"& $realSet $a }\n")
+			case "second registered":
 				h.render("$realTry = ${function:Try-ScheduleRestart}\nfunction Try-ScheduleRestart { $r = & $realTry; " + open + "; $r }")
-			} else {
+			case "second running":
 				h.render(helperPrefix(open))
 			}
 			h.mustRun("the agent will restart in a few seconds", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
@@ -861,14 +863,16 @@ func TestWindowsUninstallInstallDirIsJunction(t *testing.T) {
 	const order = `    $problems += @(Remove-Tree $StateDir -LockDown:($Scope -eq 'system'))
     $problems += @(Remove-Tree $InstallDir -LockDown:($Scope -eq 'system'))
 `
-	for _, swap := range []bool{false, true} {
-		t.Run(fmt.Sprintf("swapped=%v", swap), func(t *testing.T) {
+	for _, name := range []string{"state first", "install dir first"} {
+		swap := name == "install dir first"
+		t.Run(name, func(t *testing.T) {
 			h := newWinHarness(t, "user")
 			target := newLinkedInstall(t)
 			if err := os.MkdirAll(filepath.Dir(h.install), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			junction(t, h.install, target.dir)
+			h.render("function Remove-Tree([string]$path, [switch]$LockDown) { return [MultisshRemover]::Remove((Split-Path -Parent $path), [string[]](Split-Path -Leaf $path), [bool]$LockDown) }")
 			if swap {
 				data, err := os.ReadFile(h.installPath)
 				if err != nil {
