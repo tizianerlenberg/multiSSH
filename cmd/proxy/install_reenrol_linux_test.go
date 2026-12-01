@@ -275,6 +275,7 @@ type reenrolHarness struct {
 	enrolled                          int
 	noManageCopy                      bool
 	enrol                             func() bool // may wait, and refuse
+	noCertificate                     bool
 }
 
 // env is the environment of an installer, and of nothing that depends on it.
@@ -350,6 +351,10 @@ func newReenrolHarness(t *testing.T, goos, scope string, real bool) *reenrolHarn
 	mux.HandleFunc("/enroll", func(w http.ResponseWriter, r *http.Request) {
 		if h.enrol != nil && !h.enrol() {
 			http.Error(w, "fixture", http.StatusForbidden)
+			return
+		}
+		if h.noCertificate {
+			io.WriteString(w, "{}")
 			return
 		}
 		h.enrolled++
@@ -786,6 +791,9 @@ func TestReenrolChecksThePlistFirst(t *testing.T) {
 		!strings.Contains(out, h.unit+": fixture says no") || strings.Contains(out, "restarting") {
 		t.Errorf("unexpected result: %v\n%s", err, out)
 	}
+	if image, _ := os.ReadFile(filepath.Join(h.bin, "multissh-agent")); !bytes.HasSuffix(image, []byte("old build")) {
+		t.Error("the refused installation replaced the binary")
+	}
 	time.Sleep(4 * time.Second)
 	if h.pid() != old {
 		t.Errorf("the running agent is pid %d, was %d", h.pid(), old)
@@ -1033,6 +1041,107 @@ func TestInstallerLockEndsWithTheProcess(t *testing.T) {
 			h.install("--reenroll")
 			h.waitForNewAgent(old, "new build")
 		})
+	}
+}
+
+// Nor do the service manager's commands keep it, which an installer calls from
+// subshells as well.
+func TestInstallerLockEndsDespiteAHangingCommand(t *testing.T) {
+	for _, c := range []struct{ goos, tool, args string }{
+		{"linux", "systemctl", "--user is-active"}, {"linux", "systemctl", "--user daemon-reload"},
+		{"linux", "loginctl", "show-user"}, {"linux", "loginctl", "enable-linger"},
+		{"darwin", "launchctl", "print"}, {"darwin", "launchctl", "bootstrap"},
+	} {
+		t.Run(c.tool+" "+c.args, func(t *testing.T) {
+			h := newReenrolHarness(t, c.goos, "user", false)
+			old := h.freshInstall()
+			held, gate, real := filepath.Join(h.dir, "held"), filepath.Join(h.dir, "gate"), filepath.Join(h.dir, c.tool)
+			t.Cleanup(func() { os.WriteFile(gate, nil, 0o644) })
+			if c.tool == "loginctl" {
+				h.stubTool(c.tool, "echo no\n")
+			}
+			if err := os.Rename(filepath.Join(h.stub, c.tool), real); err != nil {
+				t.Fatal(err)
+			}
+			h.stubTool(c.tool, "case \"$*\" in '"+c.args+"'*) if mkdir '"+held+"' 2>/dev/null; then\n"+
+				"while [ ! -e '"+gate+"' ]; do sleep 0.05; done; exit 1\nfi;; esac\nexec '"+real+"' \"$@\"\n")
+			first, _ := h.start("--reenroll")
+			h.waitFor("the command to hang", func() bool { _, err := os.Stat(held); return err == nil })
+			first.Process.Kill()
+			first.Wait()
+			second, out := h.start("--reenroll")
+			done := make(chan error, 1)
+			go func() { done <- second.Wait() }()
+			select {
+			case err := <-done:
+				if err != nil {
+					text, _ := os.ReadFile(out)
+					t.Fatalf("%v\n%s", err, text)
+				}
+			case <-time.After(30 * time.Second):
+				second.Process.Kill()
+				<-done
+				t.Fatal("the lock survived the installer")
+			}
+			h.waitForNewAgent(old, "new build")
+		})
+	}
+}
+
+// A re-enrolment that is refused after its download leaves the binary there was,
+// and the one to go back to. A restart still to come from an earlier one, or
+// anybody else's, starts that.
+func TestRefusedReenrolmentLeavesTheBinary(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, how := range []string{"refused", "no certificate"} {
+			t.Run(goos+" "+how, func(t *testing.T) {
+				h := newReenrolHarness(t, goos, "user", false)
+				old := h.freshInstall()
+				gate := filepath.Join(h.dir, "gate")
+				if goos == "darwin" {
+					h.stubTool("sleep", "PATH=/bin:/usr/bin; while [ ! -e '"+gate+"' ]; do sleep 0.05; done; exec sleep 0.01\n")
+				}
+				h.install("--reenroll")
+				bin := filepath.Join(h.bin, "multissh-agent")
+				read := func(path string) string { data, _ := os.ReadFile(path); return string(data) }
+				image, prev := read(bin), read(bin+".prev")
+				if !strings.HasSuffix(image, "new build") || !strings.HasSuffix(prev, "old build") {
+					t.Fatal("not the builds expected")
+				}
+				if goos == "linux" {
+					h.waitForNewAgent(old, "new build")
+					old = h.pid()
+				}
+				first := h.proxies
+
+				h.proxies = "ws://127.0.0.1:1/refused"
+				h.publish("refused build")
+				if how == "refused" {
+					h.enrol = func() bool { return false }
+				} else {
+					h.noCertificate = true
+				}
+				out, err := h.tryInstall("--reenroll")
+				if err == nil || !strings.Contains(out, "downloading agent") || !strings.Contains(out, "enrolling...") {
+					t.Errorf("not refused after the download: %v\n%s", err, out)
+				}
+				if read(bin) != image || read(bin+".prev") != prev {
+					t.Error("the refused installation changed the binary or the one before it")
+				}
+				if _, err := os.Stat(bin + ".new"); err == nil {
+					t.Error("the download was left behind")
+				}
+				h.proxies = first
+				if goos == "darwin" {
+					if err := os.WriteFile(gate, nil, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					h.install("--update")
+				}
+				h.waitForNewAgent(old, "new build")
+			})
+		}
 	}
 }
 

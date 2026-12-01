@@ -277,6 +277,11 @@ state_lock() {
     done
 }
 
+# A subshell has the descriptor too, so $(...) around these has to close it
+# as well.
+systemctl() { command systemctl "$@" 9>&-; }
+launchctl() { command launchctl "$@" 9>&-; }
+
 svc_name() { echo multissh-agent; }
 svc_stop() {
     case "$OS-$SCOPE" in
@@ -302,8 +307,8 @@ launchd_loaded_in() {
 # "activating" matters: an agent the proxy refuses may well be between restarts.
 svc_active() {
     case "$OS-$SCOPE" in
-        linux-system) _state=$(systemctl is-active "$(svc_name)" 2>/dev/null) || true ;;
-        linux-user)   _state=$(systemctl --user is-active "$(svc_name)" 2>/dev/null) || true ;;
+        linux-system) _state=$(exec 9>&-; systemctl is-active "$(svc_name)" 2>/dev/null) || true ;;
+        linux-user)   _state=$(exec 9>&-; systemctl --user is-active "$(svc_name)" 2>/dev/null) || true ;;
         darwin-*)     launchd_loaded_in >/dev/null; return ;;
     esac
     case "$_state" in active|activating|reloading|deactivating) return 0 ;; esac
@@ -322,8 +327,8 @@ svc_enable() {
             # the machine states a rescue tool exists for: nobody logged in.
             # Needs root, so it is a request rather than a step; if it is
             # refused the install is still good, just only while logged in.
-            if command -v loginctl >/dev/null 2>&1 && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
-                if ! loginctl enable-linger "$(id -un)" 2>/dev/null; then
+            if command -v loginctl >/dev/null 2>&1 && [ "$(exec 9>&-; loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+                if ! loginctl enable-linger "$(id -un)" 2>/dev/null 9>&-; then
                     echo "note: this agent runs only while you are logged in."
                     echo "      to keep it running across logout and reboot:"
                     echo "        sudo loginctl enable-linger $(id -un)"
@@ -382,7 +387,7 @@ svc_replace() {
                 die "installed, but the running agent could not be restarted; run: systemctl --user restart $(svc_name)"
             return ;;
     esac
-    _dom=$(launchd_loaded_in) || _dom=$LAUNCH_DOMAIN
+    _dom=$(exec 9>&-; launchd_loaded_in) || _dom=$LAUNCH_DOMAIN
     _job=net.multissh.agent.restart
     _jobfile="$STATE/restart.plist"
     # Which re-enrolment the plist is from: a later one may have replaced it.
@@ -398,6 +403,7 @@ svc_replace() {
     # shellcheck disable=SC2016
     _cmd='umask 077
 '"$_lock_try"'
+launchctl() { command launchctl "$@" 9>&-; }
 agent=net.multissh.agent
 state=${3%/*}
 log="$state/restart.log"
@@ -406,13 +412,13 @@ loaded() { launchctl print "$dom/$agent" 2>/dev/null || launchctl print "user/$(
 lasts() {
     last= same=0 tries=0
     while [ "$tries" -lt 30 ]; do
-        pid=$(loaded | sed -n "s/^[[:space:]]*pid = \([0-9][0-9]*\).*/\1/p" | head -n 1)
+        pid=$(exec 9>&-; loaded | sed -n "s/^[[:space:]]*pid = \([0-9][0-9]*\).*/\1/p" | head -n 1)
         if [ -n "$pid" ] && [ "$pid" = "$last" ]; then same=$((same + 1)); else same=0; fi
         [ "$same" -lt 5 ] || return 0
         last=$pid tries=$((tries + 1))
         sleep 1
     done
-    err=$(loaded | grep "last exit" | head -n 1)
+    err=$(exec 9>&-; loaded | grep "last exit" | head -n 1)
     return 1
 }
 finish() { [ "$direct" ] || launchctl bootout "$dom/$agent.restart"; exit "$1"; }
@@ -434,7 +440,7 @@ done
 launchctl bootout "$dom/$agent" || launchctl unload "$2"
 n=0
 gone=
-until err=$(launchctl bootstrap "$dom" "$2" 2>&1); do
+until err=$(exec 9>&-; launchctl bootstrap "$dom" "$2" 2>&1); do
     loaded || gone=1
     n=$((n + 1))
     if [ "$n" -ge 60 ]; then
@@ -579,7 +585,8 @@ sha256_of() {
     else echo ""; fi
 }
 
-# download_binary replaces the agent without ever stopping it first.
+# download_binary fetches and checks, install_binary replaces the agent without
+# ever stopping it first.
 #
 # This ordering is the whole safety property. It used to stop the service, then
 # move the new binary into place -- and when an update is driven over the
@@ -617,19 +624,28 @@ download_binary() {
         [ -n "$WANT" ] || die "the proxy has no agent build for $PLATFORM"
         echo "downloading agent $VERSION for $PLATFORM"
         fetch "$BASE_URL/dist/$PLATFORM" "$NEW" || { rm -f "$NEW"; die "download failed"; }
-        GOT=$(sha256_of "$NEW")
-        # Fail closed. An empty GOT means no hasher is installed, so the binary
-        # is unverified -- which must stop the install, not pass it. This was
-        # the one place the two installers disagreed: install.ps1 always
-        # verifies, and a POSIX box without sha256sum or shasum silently did not.
-        if [ -z "$GOT" ]; then
-            rm -f "$NEW"; die "cannot verify the download: install sha256sum or shasum first"
-        fi
-        if [ "$GOT" != "$WANT" ]; then
-            rm -f "$NEW"; die "checksum mismatch: expected $WANT, got $GOT"
-        fi
+        check_binary
     fi
+}
 
+check_binary() {
+    GOT=$(sha256_of "$NEW")
+    # Fail closed. An empty GOT means no hasher is installed, so the binary
+    # is unverified -- which must stop the install, not pass it. This was
+    # the one place the two installers disagreed: install.ps1 always
+    # verifies, and a POSIX box without sha256sum or shasum silently did not.
+    if [ -z "$GOT" ]; then
+        rm -f "$NEW"; die "cannot verify the download: install sha256sum or shasum first"
+    fi
+    if [ "$GOT" != "$WANT" ]; then
+        rm -f "$NEW"; die "checksum mismatch: expected $WANT, got $GOT"
+    fi
+}
+
+# An installation does this after everything that may refuse it: a restart still
+# to come from an earlier run starts whatever binary is there.
+install_binary() {
+    [ -n "${MULTISSH_UPDATE_FROM:-}" ] || check_binary
     chmod 0755 "$NEW"
     # Keep the outgoing binary so --rollback has something to go back to.
     if [ -f "$BIN" ]; then
@@ -676,6 +692,7 @@ if [ "$MODE" = update ]; then
         [ -n "$NEWVER" ] || NEWVER=pushed
         save_manage_copy
         download_binary
+        install_binary
         set_manifest_version "$NEWVER"
         echo "updated from a pushed binary ($NEWVER); keys and certificate untouched"
     else
@@ -746,6 +763,8 @@ state_lock
 if [ -z "$REENROLL" ] && [ -f "$MANIFEST" ]; then
     die "there is an installation in $STATE already, perhaps finished just now; nothing was changed. Run the installer again."
 fi
+# What a failed installation downloaded goes with it.
+trap 'rm -f "$BIN.new"' EXIT
 download_binary
 
 # The private key is generated here and never leaves the machine; only the
@@ -755,9 +774,6 @@ download_binary
 # machine's canonical name and every known_hosts entry for it.
 have ssh-keygen || die "need ssh-keygen"
 [ -f "$STATE/agent_host_key" ]  || ssh-keygen -t ed25519 -N '' -q -C "multissh-host"     -f "$STATE/agent_host_key"
-# The separate identity key of agents before protocol v2 is no longer used by
-# anything. A private key nobody needs is only a liability, so it goes.
-rm -f "$STATE/agent_identity" "$STATE/agent_identity.pub" "$STATE/agent_identity-cert.pub"
 
 json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\n'; }
 REQ=$(printf '{"password":"%s","name":"%s","host_key":"%s","version":"%s","platform":"%s"}' \
@@ -774,6 +790,7 @@ RESP=$(exec 9>&-; printf '%s' "$REQ" | curl -fsSL --retry 4 --retry-delay 5 -X P
 field() { printf '%s' "$RESP" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p" | head -1; }
 unescape() { printf '%b' "$1"; }
 
+[ -n "$(field certificate)" ] || die "the proxy returned no certificate"
 unescape "$(field certificate)"      > "$STATE/agent_host_key-cert.pub"
 unescape "$(field ca)"               > "$STATE/proxy_ca.pub"
 if [ ! -f "$STATE/agent_authorized_keys" ]; then
@@ -781,7 +798,6 @@ if [ ! -f "$STATE/agent_authorized_keys" ]; then
 fi
 CANONICAL=$(field canonical)
 FRIENDLY=$(field friendly)
-[ -s "$STATE/agent_host_key-cert.pub" ] || die "the proxy returned no certificate"
 
 printf 'PROXY=%s\n' "$PROXY_LIST" > "$STATE/config"
 chmod 0600 "$STATE"/agent_host_key "$STATE/config"
@@ -906,15 +922,24 @@ print_summary() {
 EOF
 }
 
+# The separate identity key of agents before protocol v2 is no longer used by
+# anything. A private key nobody needs is only a liability, so it goes.
+replace_binary() {
+    install_binary
+    rm -f "$STATE/agent_identity" "$STATE/agent_identity.pub" "$STATE/agent_identity-cert.pub"
+}
+
 # With an agent already running -- a re-enrolment, or an install whose manifest
 # was lost -- it is still the old binary with the old arguments, and starting
 # the service again would change nothing. This script may be running inside
 # that very agent, so the restart is the last thing it does.
 if svc_active; then
-    svc_enable || die "installed, but the service manager refused the new unit; the running agent was left alone"
+    svc_enable || die "enrolled, but the service manager refused the new unit; the running agent was left alone, and so was its binary"
+    replace_binary
     print_summary "installed; restarting the running agent now"
     svc_replace
 else
+    replace_binary
     svc_start
     print_summary "installed and running"
 fi

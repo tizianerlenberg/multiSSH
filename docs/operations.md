@@ -32,12 +32,14 @@ enrol again while keeping the host key and machine name. That restarts the
 agent as its last step, after every file is written and everything is printed,
 so it can be run through the agent itself; the session ends with the restart.
 On macOS and Windows a restart that fails after the session has ended leaves a
-line in `restart.log` in the state directory, with the command to try again on
-macOS. Installing, rolling back and restarting the agent take turns, through
-`restart.lock` there: a run that finds another one under way waits up to four
+line in `restart.log`, with the command to try again on macOS. Installing,
+rolling back and restarting the agent take turns, through `restart.lock`. Both
+are in the state directory, and for a Windows system agent in `restart` in the
+install directory. A run that finds another one under way waits up to four
 minutes and then gives up without having changed anything. A signed self-update
 takes no part in this. On Linux and macOS the lock needs `flock` or `perl`;
-without either there is none.
+without either there is none. A re-enrolment that the proxy refuses leaves the
+installed binary and the one before it as they were.
 Set startup
 options at enrolment by passing `--update-channel=beta` or `--no-self-update`
 to `install.sh`. On an existing Linux or macOS install, edit the systemd unit

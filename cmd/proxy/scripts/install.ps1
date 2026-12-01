@@ -174,26 +174,64 @@ function Get-Manifest {
 # Without it a restart still to come from an earlier run could end the session
 # this one runs in, half way through.
 #
-# The lock is a file in the state directory, which nobody else can open; a named
-# mutex could be held by any local user. The directory is checked before every
-# attempt: what was verified may be gone by now. The file may be deleted
-# meanwhile, so an uninstall is not in anybody's way.
+# The lock is a file nobody else can open; a named mutex could be held by any
+# local user. The file may be deleted meanwhile, so an uninstall is not in
+# anybody's way. A user's is in the state directory. The system's is not: once an
+# uninstall has removed that, anybody can put a link there, between any check of
+# the path and its use. It is in a directory of its own in the install directory,
+# where only administrators create anything, and which keeps others from opening
+# the lock, as anyone may read what is beside it.
 #
 # What was read before has to be read again after. The restart processes take
 # the same lock, and nothing waits for them while holding it.
+# Assert-Program ends the script over a directory that is a link, or that others
+# own or have any of these rights to.
+function Assert-Program($path, $rights) {
+    $sid = [Security.Principal.SecurityIdentifier]
+    $problem = "refusing $path; nothing was changed:"
+    try {
+        $item = Get-Item -LiteralPath $path -Force
+        $acl = Get-Acl -LiteralPath $path
+        $owner = $acl.GetOwner($sid).Value
+    } catch { Die "$problem its ACL cannot be read" }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { Die "$problem it is a link" }
+    # The last one is TrustedInstaller, which owns what Windows came with.
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    if ($owner -notin $trusted) { Die "$problem it belongs to $owner" }
+    foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+            -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+            ([int]$rule.FileSystemRights -band $rights)) {
+            Die "$problem $($rule.IdentityReference.Value) has access to it that only administrators should have"
+        }
+    }
+}
+
+function Initialize-LockDir {
+    if ($Scope -ne 'system') { return }
+    if (-not (Test-Path -LiteralPath $InstallDir)) { New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null }
+    # Everything that writes, in the directory or to its ACL, owner or attributes.
+    Assert-Program $InstallDir 0x500D0156
+    New-ProtectedDirectory $LockDir 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+    Assert-Program $LockDir -1
+}
+
 $script:StateLock = $null
 function Enter-StateLock {
+    $ready = $false
     for ($i = 0; ; $i++) {
         $state = Get-Item -LiteralPath $StateDir -Force -ErrorAction SilentlyContinue
         if (-not $state) { Die "$StateDir is gone; nothing was changed" }
         if ($Scope -eq 'system') { Assert-SystemStateItem $state }
+        if (-not $ready) { Initialize-LockDir; $ready = $true }
         try {
-            $script:StateLock = [IO.File]::Open("$StateDir\restart.lock", 'OpenOrCreate', 'ReadWrite', 'Delete')
+            $script:StateLock = [IO.File]::Open("$LockDir\restart.lock", 'OpenOrCreate', 'ReadWrite', 'Delete')
             return
         } catch {
             $e = $_.Exception.GetBaseException()
             # Anything but a sharing violation does not get better by waiting.
-            if ($e.HResult -ne 0x80070020) { Die "could not lock $StateDir ($($e.Message)); nothing was changed" }
+            if ($e.HResult -ne 0x80070020) { Die "could not lock $LockDir ($($e.Message)); nothing was changed" }
         }
         if ($i -eq 0) { Write-Host 'waiting for another installation or restart to finish...' }
         if ($i -ge 240) { Die 'another installation or restart of this agent is still running; nothing was changed. Try again later.' }
@@ -416,8 +454,9 @@ function Test-AgentActive {
 # was started by: the name is shared, and a task found there may belong to a newer
 # re-enrolment and have yet to run. A running instance goes on without its task.
 #
-# The state directory is checked before anything is opened in it. After an
-# uninstall anybody can create another one there.
+# The state directory is checked first: after an uninstall anybody can create
+# another one there. Nothing is opened in the system's, not even then; its lock
+# and log are in the install directory, see Enter-StateLock.
 #
 # Everything found while stopping is old, including a worker the old supervisor
 # started in between. With any of it left nothing is started beside it, and
@@ -438,6 +477,7 @@ function Get-RestartCommand {
 `$ErrorActionPreference = 'SilentlyContinue'
 `$binary = '$(& $q $Binary)'
 `$state = '$(& $q $StateDir)'
+`$lockdir = '$(& $q $LockDir)'
 function Test-State {
     `$dir = Get-Item -LiteralPath `$state -Force
     if (-not `$dir) { return `$false }
@@ -452,7 +492,7 @@ function Test-State {
     return @(`$who | Where-Object { `$_ -notin 'S-1-5-18', 'S-1-5-32-544', '$me' }).Count -eq 0
 }
 function Note(`$m) {
-    if (Test-State) { "`$(Get-Date -Format s) restart: `$m" | Add-Content -LiteralPath "`$state\restart.log" -Encoding UTF8 }
+    "`$(Get-Date -Format s) restart: `$m" | Add-Content -LiteralPath "`$lockdir\restart.log" -Encoding UTF8
 }
 function Fail(`$m) { Note `$m; exit 1 }
 function Find-Agent {
@@ -463,7 +503,7 @@ function Find-Agent {
 `$lock = `$null
 for (`$i = 0; -not `$lock; `$i++) {
     if (-not (Test-State)) { exit 1 }
-    try { `$lock = [IO.File]::Open("`$state\restart.lock", 'OpenOrCreate', 'ReadWrite', 'Delete') }
+    try { `$lock = [IO.File]::Open("`$lockdir\restart.lock", 'OpenOrCreate', 'ReadWrite', 'Delete') }
     catch {
         `$e = `$_.Exception.GetBaseException()
         if (`$e.HResult -ne 0x80070020 -and `$i -ge 240) { Fail "the lock cannot be opened; the agent was left alone: `$(`$e.Message)" }
@@ -595,25 +635,38 @@ function Expected-Hash {
     return $null
 }
 
-# Replaces the agent without stopping it first, matching install.sh.
+# Assert-Download ends the script unless the download is what the proxy says it
+# is. Called again before every use of the file.
+function Assert-Download {
+    $want = Expected-Hash
+    $got = (Get-FileHash "$Binary.new" -Algorithm SHA256).Hash.ToLower()
+    if ($got -ne $want.ToLower()) {
+        Remove-Item "$Binary.new" -Force
+        Die "checksum mismatch: expected $want, got $got"
+    }
+}
+
+function Download-Binary {
+    if (-not (Expected-Hash)) { Die 'the proxy has no agent build for windows-amd64' }
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Write-Host "downloading agent $Version for windows-amd64"
+    Invoke-WebRequest -Uri "$BaseUrl/dist/windows-amd64" -OutFile "$Binary.new" -UseBasicParsing
+    Assert-Download
+    # It is run once from here, see Install-Binary.
+    Unblock-File -Path "$Binary.new" -ErrorAction SilentlyContinue
+}
+
+# Replaces the agent without stopping it first, matching install.sh. Nothing that
+# can fail for a reason of its own comes after this: a restart still to come from
+# an earlier run starts whatever binary is there.
 #
 # Windows will not let a running .exe be overwritten, but it will let one be
 # renamed. So the outgoing binary is renamed aside and the new one takes its
 # place; the running process is undisturbed and only the restart at the end
 # interrupts anything. An update driven over the agent's own tunnel therefore
 # cannot leave the machine with no agent at all.
-function Download-Binary {
-    $want = Expected-Hash
-    if (-not $want) { Die 'the proxy has no agent build for windows-amd64' }
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $new = "$Binary.new"
-    Write-Host "downloading agent $Version for windows-amd64"
-    Invoke-WebRequest -Uri "$BaseUrl/dist/windows-amd64" -OutFile $new -UseBasicParsing
-    $got = (Get-FileHash $new -Algorithm SHA256).Hash.ToLower()
-    if ($got -ne $want.ToLower()) {
-        Remove-Item $new -Force
-        Die "checksum mismatch: expected $want, got $got"
-    }
+function Install-Binary {
+    Assert-Download
     if (Test-Path $Binary) {
         # Whatever is already at .prev may be the image of a process that is
         # still running -- an update whose restart did not take leaves exactly
@@ -628,7 +681,7 @@ function Download-Binary {
         }
         Move-Item -Force $Binary "$Binary.prev"
     }
-    Move-Item -Force $new $Binary
+    Move-Item -Force "$Binary.new" $Binary
 
     # Tidy up parked copies that nothing holds open any more. Failures are
     # expected and ignored: one of them is probably still running.
@@ -658,11 +711,11 @@ function Download-Binary {
 # Windows PowerShell does not quote array elements for you and these paths sit
 # under a user profile: "C:\Users\Firstname Lastname\AppData\..." would
 # otherwise arrive as two arguments.
-function Invoke-Agent($argstring) {
+function Invoke-Agent($argstring, $exe = $Binary) {
     $out = [IO.Path]::GetTempFileName()
     $err = [IO.Path]::GetTempFileName()
     try {
-        $p = Start-Process -FilePath $Binary -ArgumentList $argstring `
+        $p = Start-Process -FilePath $exe -ArgumentList $argstring `
             -Wait -PassThru -NoNewWindow `
             -RedirectStandardOutput $out -RedirectStandardError $err
         return @{
@@ -1005,16 +1058,21 @@ public static class MultisshRemover {
 # so there is no moment at which somebody else could open it.
 function New-PrivateDirectory {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $acl = New-Object Security.AccessControl.DirectorySecurity
-    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)")
     $path = Join-Path ([IO.Path]::GetTempPath()) ('multissh-' + [Guid]::NewGuid().ToString('N'))
+    New-ProtectedDirectory $path "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)"
+    return $path
+}
+
+# Leaves a directory that exists as it is.
+function New-ProtectedDirectory($path, $sddl) {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm($sddl)
     $dir = New-Object IO.DirectoryInfo $path
     if ('System.IO.FileSystemAclExtensions' -as [type]) {
         [IO.FileSystemAclExtensions]::Create($dir, $acl)
     } else {
         $dir.Create($acl)
     }
-    return $path
 }
 
 function Initialize-Remover {
@@ -1112,6 +1170,8 @@ if ($Scope -eq 'system') {
 }
 $Binary   = Join-Path $InstallDir 'multissh-agent.exe'
 $Manifest = Join-Path $StateDir 'manifest.json'
+# See Enter-StateLock.
+$LockDir  = if ($Scope -eq 'system') { Join-Path $InstallDir 'restart' } else { $StateDir }
 
 if ($NoTcpForwarding -and ($Update -or $Rollback -or $Uninstall -or $StartOnly)) {
     Die '-NoTcpForwarding is only available when enrolling an agent'
@@ -1393,7 +1453,7 @@ if (($existing -or $Scope -eq 'user') -and [bool](Get-Manifest) -ne [bool]$exist
     Die 'another installation or uninstall finished here meanwhile; nothing was changed. Run the installer again.'
 }
 
-# Before the binary is renamed aside. Anything running here is the old agent,
+# Before anything is replaced. Whatever is running here is the old agent,
 # and this script may be running in one of its sessions: nothing stops it until
 # the very end.
 $running = @(Find-AgentProcesses $Binary)
@@ -1407,7 +1467,7 @@ Download-Binary
 # which is what lets a re-enrolment keep the machine's canonical name.
 $hostPath = Join-Path $StateDir 'agent_host_key'
 $certPath = Join-Path $StateDir 'agent_host_key-cert.pub'
-$r = Invoke-Agent ('-show-keys -host-key "{0}"' -f $hostPath)
+$r = Invoke-Agent ('-show-keys -host-key "{0}"' -f $hostPath) "$Binary.new"
 if ($r.Code -ne 0) { Die "the agent could not generate its key: $($r.Err)" }
 $keys = $r.Out
 
@@ -1415,12 +1475,6 @@ $hostKey = ($keys | Where-Object { $_ -like 'host *' } | Select-Object -First 1)
 if (-not $hostKey) {
     Die "unexpected output from -show-keys; got: $keys"
 }
-# The separate identity key of agents before protocol v2 is no longer used by
-# anything. A private key nobody needs is only a liability, so it goes.
-foreach ($old in 'agent_identity', 'agent_identity.pub', 'agent_identity-cert.pub') {
-    Remove-Item -Force (Join-Path $StateDir $old) -ErrorAction SilentlyContinue
-}
-
 Write-Host 'enrolling...'
 $body = @{
     password     = $Password
@@ -1436,6 +1490,8 @@ try {
 } catch {
     Die "enrolment refused (wrong or expired password?): $($_.Exception.Message)"
 }
+
+if (-not $resp.certificate) { Die 'the proxy returned no certificate' }
 
 Write-KeyFile $certPath                                       $resp.certificate
 Write-KeyFile (Join-Path $StateDir 'proxy_ca.pub')            $resp.ca
@@ -1483,6 +1539,14 @@ try {
 # restart comes last, because it may well end this script.
 $active = $running.Count -gt 0 -or (Test-AgentActive)
 Set-AgentDefinition $argline
+# Only now, because a definition can be refused as well. Until here the binary is
+# the one that was there.
+Install-Binary
+# The separate identity key of agents before protocol v2 is no longer used by
+# anything. A private key nobody needs is only a liability, so it goes.
+foreach ($old in 'agent_identity', 'agent_identity.pub', 'agent_identity-cert.pub') {
+    Remove-Item -Force (Join-Path $StateDir $old) -ErrorAction SilentlyContinue
+}
 # Asked again: a restart still under way from an earlier run may have started an
 # agent meanwhile, with the definition before this one. A later start has this.
 $active = $active -or (Test-AgentActive) -or @(Find-AgentProcesses $Binary).Count -gt 0
@@ -1514,4 +1578,8 @@ Write-Host "    & ([scriptblock]::Create((Get-Content `$m -Raw))) -Uninstall"
 Write-Host ""
 
 if ($active) { Restart-Agent $argline $running }
-} finally { Exit-StateLock }
+} finally {
+    # What a failed installation downloaded. Without the lock it is another's.
+    if ($script:StateLock) { Remove-Item -LiteralPath "$Binary.new" -Force -ErrorAction SilentlyContinue }
+    Exit-StateLock
+}

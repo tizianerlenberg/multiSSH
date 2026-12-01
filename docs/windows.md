@@ -62,8 +62,10 @@ detached process instead, and left alone with an error if that fails too.
 The restart waits for an installation, rollback or `-StartOnly` that is running,
 so that it does not end the session one of them runs in, and they wait for it.
 If that restart does not end the old agent it starts nothing beside it. This, and
-an agent that does not start again, leave a line in `restart.log` in the state
-directory.
+an agent that does not start again, leave a line in `restart.log`. The log and
+the lock of a system agent are in `C:\Program Files\multiSSH\restart`, which only
+SYSTEM and administrators have access to; a user agent has them in its state
+directory. An install directory that others may write to is refused.
 
 See [Update trust](operations.md#update-trust) for signed update checks and
 migration from older management scripts.

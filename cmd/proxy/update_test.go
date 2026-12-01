@@ -40,7 +40,7 @@ func section(t *testing.T, script, start, end string) string {
 	return got
 }
 
-// Regression. download_binary used to stop the service before moving the new
+// Regression. The swap used to stop the service before moving the new
 // binary into place. Driven over the agent's own tunnel -- the only way to
 // reach a machine behind NAT -- that stop killed the update script with it,
 // because systemd tears down the whole cgroup. The binary was never replaced,
@@ -49,18 +49,18 @@ func section(t *testing.T, script, start, end string) string {
 //
 // The fix is an ordering property, so that is what is asserted: nothing may
 // stop the service before the binary is in place.
-func TestDownloadBinaryNeverStopsTheServiceFirst(t *testing.T) {
-	body := section(t, installerSource(t), `^download_binary\(\) \{`, `^\}`)
+func TestInstallBinaryNeverStopsTheServiceFirst(t *testing.T) {
+	body := section(t, installerSource(t), `^install_binary\(\) \{`, `^\}`)
 
-	if strings.Contains(body, "svc_stop") {
-		t.Error("download_binary stops the service; an update driven over the tunnel would kill itself before replacing the binary")
+	if strings.Contains(body, "svc_stop") || strings.Contains(section(t, installerSource(t), `^download_binary\(\) \{`, `^\}`), "svc_stop") {
+		t.Error("install_binary stops the service; an update driven over the tunnel would kill itself before replacing the binary")
 	}
 	if !strings.Contains(body, `mv "$NEW" "$BIN"`) {
-		t.Error("download_binary no longer swaps the binary with a rename; ETXTBSY will force a stop back into this path")
+		t.Error("install_binary no longer swaps the binary with a rename; ETXTBSY will force a stop back into this path")
 	}
 	// The temporary file has to sit beside the target. Across filesystems mv
 	// degrades to copy-and-unlink, which cannot write a running executable.
-	if !strings.Contains(body, `NEW="$BIN.new"`) {
+	if !strings.Contains(section(t, installerSource(t), `^download_binary\(\) \{`, `^\}`), `NEW="$BIN.new"`) {
 		t.Error("the download target is not beside the binary; mv would fall back to a copy and hit ETXTBSY")
 	}
 	if !strings.Contains(body, `"$BIN.prev"`) {
@@ -726,7 +726,7 @@ func TestPowerShellRunsTheAgentThroughStartProcess(t *testing.T) {
 	if strings.Contains(script, "& $Binary -show-keys") {
 		t.Error("the agent is invoked with & , which neither waits for nor captures a GUI-subsystem binary")
 	}
-	if !strings.Contains(script, "Start-Process -FilePath $Binary") {
+	if !strings.Contains(script, "Start-Process -FilePath $exe") {
 		t.Error("the agent is not run through Start-Process")
 	}
 	for _, want := range []string{"-Wait -PassThru", "-RedirectStandardOutput $out"} {
@@ -809,7 +809,7 @@ func TestPowerShellUnblocksTheDownloadedBinary(t *testing.T) {
 	// After the swap, not before: unblocking the temporary file would be undone
 	// by the rename.
 	unblock := strings.Index(script, "Unblock-File -Path $Binary")
-	move := strings.Index(script, "Move-Item -Force $new $Binary")
+	move := strings.Index(script, `Move-Item -Force "$Binary.new" $Binary`)
 	if move < 0 || unblock < move {
 		t.Error("the binary is unblocked before it is moved into place")
 	}
@@ -883,7 +883,7 @@ func TestPowerShellRestartsFromOutsideTheSession(t *testing.T) {
 // is supposed to be the safe one.
 func TestPowerShellSwapSurvivesALockedPreviousBinary(t *testing.T) {
 	body := section(t, withoutComments(powershellInstaller(t)),
-		`^function Download-Binary \{`, `^\}`)
+		`^function Install-Binary \{`, `^\}`)
 
 	if strings.Contains(body, `Remove-Item -Force "$Binary.prev"`) {
 		t.Error("the swap still tries to delete the previous binary, which fails when it is a running image")

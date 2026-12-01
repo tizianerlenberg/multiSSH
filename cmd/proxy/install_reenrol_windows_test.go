@@ -119,8 +119,15 @@ func helperPrefix(commands string) string {
 		"function Get-RestartCommand { @'\n" + commands + "\n'@ + \"`n\" + (& $realRestartCommand) }\n"
 }
 
+func (h *winHarness) lockDir() string {
+	if h.scope == "system" {
+		return filepath.Join(h.install, "restart")
+	}
+	return h.state
+}
+
 func (h *winHarness) restartLog() string {
-	data, _ := os.ReadFile(filepath.Join(h.state, "restart.log"))
+	data, _ := os.ReadFile(filepath.Join(h.lockDir(), "restart.log"))
 	return string(data)
 }
 
@@ -894,17 +901,23 @@ function Test-Supervised { return $false }
 	}
 }
 
-// What the restart opens it only opens in a directory that passes the checks
-// the installer made.
+// The restart opens nothing in a state directory, and nothing at all without one
+// that passes the checks the installer made.
 func TestWindowsReenrolRestartChecksState(t *testing.T) {
-	for _, kind := range []string{"untrusted", "junction"} {
+	for _, kind := range []string{"untrusted", "junction", "junction after the check"} {
 		t.Run(kind, func(t *testing.T) {
 			h := newWinHarness(t, "system")
 			h.freshInstall()
 			old := h.processes()
 			path := func(name string) string { return filepath.Join(h.dir, name) }
 			h.publish("checked")
-			h.render(helperPrefix(hold(path("helper"), path("helper-go"))))
+			prefix := hold(path("helper"), path("helper-go"))
+			if kind == "junction after the check" {
+				// What is checked is the directory of the install.
+				prefix = "function Get-Acl($LiteralPath) { $acl = Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $LiteralPath\n" +
+					prefix + "return $acl }\n"
+			}
+			h.render(helperPrefix(prefix))
 			h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
 			waitFor(t, "the restart to be held", 2*time.Minute, exists(path("helper")))
 			target := newVictim(t)
@@ -914,7 +927,7 @@ func TestWindowsReenrolRestartChecksState(t *testing.T) {
 				h.mustRun("removed.", "-Uninstall")
 				junction(t, h.state, target.dir)
 			}
-			os.Remove(filepath.Join(h.state, "restart.lock"))
+			os.Remove(filepath.Join(h.lockDir(), "restart.lock"))
 			if err := os.WriteFile(path("helper-go"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -922,8 +935,8 @@ func TestWindowsReenrolRestartChecksState(t *testing.T) {
 				return powershell(t, "@(Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe' AND ProcessId <> $PID AND CommandLine LIKE '%-EncodedCommand%'\").Count") == "0"
 			})
 			for _, name := range []string{"restart.lock", "restart.log"} {
-				if exists(filepath.Join(h.state, name))() {
-					t.Errorf("%s was created in a directory that does not pass", name)
+				if exists(filepath.Join(h.state, name))() || exists(filepath.Join(h.lockDir(), name))() {
+					t.Errorf("%s was created beside state that does not pass", name)
 				}
 			}
 			target.check(t)
@@ -932,6 +945,92 @@ func TestWindowsReenrolRestartChecksState(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A re-enrolment that is refused after its download, with the restart of an
+// earlier one still to come: that starts what the earlier one installed.
+func TestWindowsReenrolRefusedKeepsBinary(t *testing.T) {
+	for _, c := range []struct{ scope, how string }{{"system", "enrolment"}, {"user", "enrolment"}, {"user", "definition"}} {
+		t.Run(c.scope+"-"+c.how, func(t *testing.T) {
+			h := newWinHarness(t, c.scope)
+			h.freshInstall()
+			old := h.processes()
+			path := func(name string) string { return filepath.Join(h.dir, name) }
+			h.publish("kept")
+			h.render(helperPrefix(hold(path("helper"), path("helper-go"))))
+			h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+			waitFor(t, "the restart to be held", 2*time.Minute, exists(path("helper")))
+			kept := h.proxies
+			image, err := os.ReadFile(h.bin)
+			if err != nil || !bytes.HasSuffix(image, []byte("kept")) {
+				t.Fatalf("not the first build (%v)", err)
+			}
+			prev, err := os.ReadFile(h.bin + ".prev")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h.publish("refused")
+			var out string
+			if c.how == "enrolment" {
+				out = h.mustRefuse("enrolment refused", "-Reenroll", "-Name", "fixture", "-Password", "wrong")
+			} else {
+				// An alias, which a module loaded later does not undo.
+				h.render("function Refuse { throw 'fixture refusal' }\nSet-Alias Register-ScheduledTask Refuse\n")
+				out = h.mustRefuse("could not update the scheduled task", strings.Fields(reenrolArgs)...)
+			}
+			if !strings.Contains(out, "downloading agent") || !strings.Contains(out, "enrolling...") {
+				t.Errorf("refused before the download:\n%s", out)
+			}
+			for name, want := range map[string][]byte{h.bin: image, h.bin + ".prev": prev} {
+				if now, err := os.ReadFile(name); err != nil || !bytes.Equal(now, want) {
+					t.Errorf("the refused installation changed %s (%v)", name, err)
+				}
+			}
+			if exists(h.bin + ".new")() {
+				t.Error("the download was left behind")
+			}
+			h.build, h.proxies = "kept", kept
+			if err := os.WriteFile(path("helper-go"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			h.waitForHelpers()
+			h.waitForAgent(old)
+			h.checkCertificate(true)
+		})
+	}
+}
+
+// Nobody but administrators can hold the lock of a system agent, or put anything
+// where it is, and an installer does not use an install directory where they can.
+func TestWindowsReenrolLockDirectory(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	old, build, proxies := h.processes(), h.build, h.proxies
+	for _, path := range []string{h.lockDir(), filepath.Join(h.lockDir(), "restart.lock")} {
+		sids := powershell(t, "(Get-Acl -LiteralPath '"+path+"').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]).IdentityReference.Value | Sort-Object -Unique")
+		if got := strings.Join(strings.Fields(sids), " "); got != "S-1-5-18 S-1-5-32-544" {
+			t.Errorf("%s is open to %q", path, got)
+		}
+	}
+	image, err := os.ReadFile(h.bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.publish("writable")
+	for _, dir := range []string{h.install, h.lockDir()} {
+		mustCommand(t, "icacls.exe", dir, "/grant", "*S-1-5-32-545:(W)")
+		h.mustRefuse("nothing was changed", strings.Fields(reenrolArgs)...)
+		mustCommand(t, "icacls.exe", dir, "/remove:g", "*S-1-5-32-545")
+		if now, err := os.ReadFile(h.bin); err != nil || !bytes.Equal(now, image) {
+			t.Errorf("the refused installation changed the binary (%v)", err)
+		}
+	}
+	h.sameAgent("after the refusals", old)
+	h.build, h.proxies = build, proxies
+	h.waitForAgent(nil)
+	h.mustRun("removed.", "-Uninstall")
+	h.mustBeGone()
 }
 
 // Run in a shell that lives on, the lock ends with the script.
@@ -946,7 +1045,7 @@ func TestWindowsReenrolLockInLivingShell(t *testing.T) {
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fmt.Sprintf(
 			"try { & ([scriptblock]::Create((Get-Content -LiteralPath '%s' -Raw))) -Scope system -Yes %s } catch { \"caught: $_\" }\n"+
 				"$ErrorActionPreference = 'Stop'; $l = [IO.File]::Open('%s\\restart.lock', 'Open', 'ReadWrite', 'Delete'); $l.Dispose(); 'lock ' + 'free'",
-			h.installPath, reenrolArgs, h.state))
+			h.installPath, reenrolArgs, h.lockDir()))
 		cmd.Env = h.env
 		out, err := cmd.CombinedOutput()
 		text := string(out)
@@ -1245,6 +1344,7 @@ func TestWindowsUninstallRacingJunctions(t *testing.T) {
 	deleting := filepath.Join(h.dir, "deleting")
 	h.render(fmt.Sprintf(`$realRemove = ${function:Remove-Tree}
 function Remove-Tree([string]$path, [switch]$LockDown) {
+    if ($path -ne $StateDir) { return & $realRemove $path -LockDown:$LockDown }
     [IO.File]::WriteAllText('%[1]s', 'x')
     $until = [DateTime]::UtcNow.AddSeconds(5)
     do { $problems = & $realRemove $path -LockDown:$LockDown } while ([DateTime]::UtcNow -lt $until)
