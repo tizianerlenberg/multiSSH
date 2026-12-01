@@ -280,7 +280,8 @@ svc_active() {
     return 1
 }
 # svc_enable makes the manager read what was written and start it at boot, and
-# touches nothing that is running.
+# touches nothing that is running. launchd reads a plist only once the old job is
+# gone, when it is too late to find out that it is no good.
 svc_enable() {
     case "$OS-$SCOPE" in
         linux-system) systemctl daemon-reload && systemctl enable "$(svc_name)" || return 1 ;;
@@ -297,6 +298,11 @@ svc_enable() {
                     echo "      to keep it running across logout and reboot:"
                     echo "        sudo loginctl enable-linger $(id -un)"
                 fi
+            fi
+            ;;
+        darwin-*)
+            if command -v plutil >/dev/null 2>&1; then
+                plutil -lint "$PLIST" >&2 || return 1
             fi
             ;;
     esac
@@ -351,17 +357,37 @@ svc_replace() {
     _jobfile="$STATE/restart.plist"
     # Expanded by the shell that runs it, not by this one. The bootout is not
     # complete when it returns, and bootstrap fails until it is: hence retries.
+    # load succeeds whether or not it loaded anything, so launchd is asked. What
+    # still fails leaves a line in the log, the plist, and this job's, which is
+    # the way to try again: nobody is watching.
     # shellcheck disable=SC2016
-    _cmd='sleep 2
-launchctl bootout "$1/net.multissh.agent" || launchctl unload "$2"
+    _cmd='umask 077
+agent=net.multissh.agent
+log="${3%/*}/restart.log"
+loaded() { launchctl print "$1/$agent" || launchctl print "user/$(id -u)/$agent"; }
+finish() { launchctl bootout "$1/$agent.restart"; exit "$2"; }
+fail() {
+    echo "$(date) restart: $4; $err" >> "$log"
+    echo "  to try again: launchctl bootstrap $1 \"$3\"" >> "$log"
+    finish "$1" 1
+}
+sleep 2
+launchctl bootout "$1/$agent" || launchctl unload "$2"
 n=0
-until launchctl bootstrap "$1" "$2"; do
+gone=
+until err=$(launchctl bootstrap "$1" "$2" 2>&1); do
+    loaded "$1" || gone=1
     n=$((n + 1))
-    if [ "$n" -ge 60 ]; then launchctl load "$2"; break; fi
+    if [ "$n" -ge 60 ]; then
+        [ "$gone" ] || fail "$1" "$2" "$3" "the old agent could not be stopped and is still running"
+        launchctl load "$2"
+        loaded "$1" && break
+        fail "$1" "$2" "$3" "the old agent was stopped and the new one could not be loaded"
+    fi
     sleep 1
 done
 rm -f "$3"
-launchctl bootout "$1/net.multissh.agent.restart"'
+finish "$1" 0'
     launchctl bootout "$_dom/$_job" >/dev/null 2>&1 || true
     if {
         cat <<EOF

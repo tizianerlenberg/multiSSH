@@ -2,21 +2,26 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -38,6 +43,94 @@ type winHarness struct {
 	env                        []string
 	caKey                      ssh.PublicKey
 	restartRecord, installPath string
+
+	// The certificates agents signed in to the proxy with, the last one for each
+	// address, and the one the previous agent had.
+	mu        sync.Mutex
+	presented map[string][]byte
+	lastCert  []byte
+}
+
+// serveAgent is the proxy's end of an agent's connection, as far as signing in.
+func (h *winHarness) serveAgent(cfg ssh.ServerConfig) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		cfg := cfg
+		cfg.PublicKeyCallback = func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			return &ssh.Permissions{Extensions: map[string]string{"key": string(key.Marshal())}}, nil
+		}
+		conn, chans, reqs, err := ssh.NewServerConn(websocket.NetConn(context.Background(), c, websocket.MessageBinary), &cfg)
+		if err != nil {
+			return
+		}
+		// Only now has the agent proven that it holds the key, too.
+		h.mu.Lock()
+		h.presented[r.URL.Path] = []byte(conn.Permissions.Extensions["key"])
+		h.mu.Unlock()
+		go ssh.DiscardRequests(reqs)
+		for nc := range chans {
+			nc.Reject(ssh.Prohibited, "fixture")
+		}
+	}
+}
+
+// checkCertificate asserts that the agent signed in with the certificate on
+// disk, and that this is not the one the agent before it had.
+func (h *winHarness) checkCertificate(fresh bool) {
+	h.t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.state, "agent_host_key-cert.pub"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	pub, _, _, _, err := ssh.ParseAuthorizedKey(data)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	cert, ok := pub.(*ssh.Certificate)
+	if !ok {
+		h.t.Fatalf("not a certificate: %s", data)
+	}
+	if fresh && bytes.Equal(h.lastCert, cert.Marshal()) {
+		h.t.Error("the certificate on disk is still the old one")
+	}
+	h.lastCert = cert.Marshal()
+	u, err := url.Parse(h.proxies)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var got []byte
+	for deadline := time.Now().Add(time.Minute); !bytes.Equal(got, h.lastCert); time.Sleep(200 * time.Millisecond) {
+		h.mu.Lock()
+		got = h.presented[u.Path]
+		h.mu.Unlock()
+		if time.Now().After(deadline) {
+			h.t.Fatalf("the agent did not sign in at %s with the certificate on disk (signed in: %v)", u.Path, got != nil)
+		}
+	}
+}
+
+// helperPrefix puts commands before the restart helper's own text, which is
+// used unchanged.
+func helperPrefix(commands string) string {
+	return "$realRestartCommand = ${function:Get-RestartCommand}\n" +
+		"function Get-RestartCommand { @'\n" + commands + "\n'@ + \"`n\" + (& $realRestartCommand) }\n"
+}
+
+func (h *winHarness) restartLog() string {
+	data, _ := os.ReadFile(filepath.Join(h.state, "restart.log"))
+	return string(data)
+}
+
+func waitFor(t *testing.T, what string, limit time.Duration, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(limit); !ok(); time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out: %s", what)
+		}
+	}
 }
 
 func powershell(t *testing.T, command string) string {
@@ -124,6 +217,19 @@ func newWinHarness(t *testing.T, scope string) *winHarness {
 		}
 		http.ServeFile(w, r, h.installPath)
 	})
+	hostKey := newTestKey(t)
+	hostCert := &ssh.Certificate{Key: hostKey.PublicKey(), CertType: ssh.HostCert, ValidBefore: ssh.CertTimeInfinity}
+	if err := hostCert.SignCert(rand.Reader, ca); err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewCertSigner(hostCert, hostKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg ssh.ServerConfig
+	cfg.AddHostKey(hostSigner)
+	h.presented = make(map[string][]byte)
+	mux.HandleFunc("/agent/", h.serveAgent(cfg))
 	h.server = httptest.NewServer(mux)
 	t.Cleanup(h.server.Close)
 	t.Cleanup(h.cleanup)
@@ -137,6 +243,7 @@ func (h *winHarness) cleanup() {
 	h.t.Helper()
 	if h.t.Failed() {
 		log, _ := os.ReadFile(filepath.Join(h.state, "agent.log"))
+		h.t.Logf("restart.log:\n%s", h.restartLog())
 		h.t.Logf("service %q, tasks %s\nprocesses %+v\nagent.log:\n%s", h.serviceArgs(),
 			powershell(h.t, "Get-ScheduledTask -TaskName 'multiSSH*' | Get-ScheduledTaskInfo | Out-String"), h.processes(), log)
 	}
@@ -159,7 +266,7 @@ func (h *winHarness) cleanup() {
 // publish puts a build on the proxy, and with it new arguments for the agent.
 func (h *winHarness) publish(build string) {
 	h.t.Helper()
-	h.build, h.proxies = build, "ws://127.0.0.1:1/"+build
+	h.build, h.proxies = build, "ws"+strings.TrimPrefix(h.server.URL, "http")+"/agent/"+build
 	image := append(bytes.Clone(h.base), build...)
 	if err := os.WriteFile(filepath.Join(h.dist, "windows-amd64"), image, 0o755); err != nil {
 		h.t.Fatal(err)
@@ -241,6 +348,7 @@ func (h *winHarness) freshInstall() {
 	h.t.Helper()
 	h.mustRun("installed and running", "-Name", "fixture", "-Password", "fixture")
 	h.waitForAgent(nil)
+	h.checkCertificate(true)
 }
 
 type winProcess struct {
@@ -357,6 +465,7 @@ func TestWindowsReenrolService(t *testing.T) {
 			t.Errorf("%s: unexpected restart path\n%s", mode, out)
 		}
 		h.waitForAgent(old)
+		h.checkCertificate(true)
 		if !strings.Contains(h.serviceArgs(), h.proxies) {
 			t.Errorf("%s: service command line is %s", mode, h.serviceArgs())
 		}
@@ -381,23 +490,28 @@ func TestWindowsReenrolService(t *testing.T) {
 	}
 }
 
-// A system agent from before the service: a task as SYSTEM, and no service.
+// becomeOldTask turns the install into a system agent from before the service:
+// a task as SYSTEM, and no service.
+func (h *winHarness) becomeOldTask() []winProcess {
+	h.t.Helper()
+	args, ok := strings.CutPrefix(h.serviceArgs(), `"`+h.bin+`" `)
+	if !ok {
+		h.t.Fatalf("service command line %s", h.serviceArgs())
+	}
+	powershell(h.t, fmt.Sprintf(`Stop-Service multissh-agent; sc.exe delete multissh-agent | Out-Null
+$a = New-ScheduledTaskAction -Execute '%s' -Argument '%s'
+$p = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName '%s' -Action $a -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $p | Out-Null
+Start-ScheduledTask -TaskName '%s'`, h.bin, args, h.taskName, h.taskName))
+	return h.waitForAgent(nil)
+}
+
 func TestWindowsReenrolMigratesOldTask(t *testing.T) {
 	for _, mode := range []string{"scheduled", "denied"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newWinHarness(t, "system")
 			h.freshInstall()
-			service := h.serviceArgs()
-			args, ok := strings.CutPrefix(service, `"`+h.bin+`" `)
-			if !ok {
-				t.Fatalf("service command line %s", service)
-			}
-			powershell(t, fmt.Sprintf(`Stop-Service multissh-agent; sc.exe delete multissh-agent | Out-Null
-$a = New-ScheduledTaskAction -Execute '%s' -Argument '%s'
-$p = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
-Register-ScheduledTask -TaskName '%s' -Action $a -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $p | Out-Null
-Start-ScheduledTask -TaskName '%s'`, h.bin, args, h.taskName, h.taskName))
-			old := h.waitForAgent(nil)
+			old := h.becomeOldTask()
 
 			h.publish("migrated")
 			if mode == "denied" {
@@ -405,6 +519,7 @@ Start-ScheduledTask -TaskName '%s'`, h.bin, args, h.taskName, h.taskName))
 			}
 			h.mustRun("installed; restarting the running agent", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
 			h.waitForAgent(old)
+			h.checkCertificate(true)
 			if h.hasTask(h.taskName) {
 				t.Error("the old task is still registered")
 			}
@@ -421,18 +536,9 @@ Start-ScheduledTask -TaskName '%s'`, h.bin, args, h.taskName, h.taskName))
 
 func TestWindowsReenrolUserTask(t *testing.T) {
 	h := newWinHarness(t, "user")
-	out, err := h.run("-Name", "fixture", "-Password", "fixture")
-	if err != nil || !strings.Contains(out, "installed and running") {
-		t.Fatalf("install: %v\n%s", err, out)
-	}
-	// A task with an interactive token needs its user to be logged on.
-	for deadline := time.Now().Add(20 * time.Second); len(h.processes()) == 0; time.Sleep(time.Second) {
-		if time.Now().After(deadline) {
-			t.Skipf("NOT TESTED: this machine does not run interactive tasks: %s",
-				powershell(t, "Get-ScheduledTask -TaskName '"+h.taskName+"' | Get-ScheduledTaskInfo | Out-String"))
-		}
-	}
-	h.waitForAgent(nil)
+	// Needs the user to be logged on interactively, as they are on a CI runner.
+	// Anywhere else this fails: it cannot be told from a broken task.
+	h.freshInstall()
 	key := h.key()
 
 	for _, mode := range []string{"scheduled", "denied", "no manifest"} {
@@ -450,6 +556,7 @@ func TestWindowsReenrolUserTask(t *testing.T) {
 		}
 		h.mustRun("installed; restarting the running agent", args...)
 		h.waitForAgent(old)
+		h.checkCertificate(true)
 		if mode == "denied" {
 			h.checkOrder()
 		}
@@ -458,12 +565,118 @@ func TestWindowsReenrolUserTask(t *testing.T) {
 	if h.key() != key {
 		t.Error("the host key changed")
 	}
+	if log := h.restartLog(); log != "" {
+		t.Errorf("a restart reported a failure: %s", log)
+	}
 	h.mustRun("removed.", "-Uninstall")
 	if h.hasTask(h.taskName) || len(h.processes()) > 0 {
 		t.Error("the agent outlived its uninstall")
 	}
 	if _, err := os.Lstat(h.install); err == nil {
 		t.Errorf("%s is still there", h.install)
+	}
+}
+
+// An agent that cannot be ended: nothing is started beside it, it is not taken
+// for the new one, and the log says so.
+func TestWindowsReenrolOldAgentSurvives(t *testing.T) {
+	for _, kind := range []string{"service", "migration"} {
+		t.Run(kind, func(t *testing.T) {
+			h := newWinHarness(t, "system")
+			h.freshInstall()
+			old := h.processes()
+			if kind == "migration" {
+				old = h.becomeOldTask()
+			}
+			h.publish("survived")
+			h.render(helperPrefix("function Stop-Process {}\nfunction Stop-Service {}\nfunction Stop-ScheduledTask {}"))
+			h.mustRun("the agent will restart in a few seconds", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
+			waitFor(t, "a line in restart.log", 2*time.Minute, func() bool { return h.restartLog() != "" })
+			if log := h.restartLog(); !strings.Contains(log, "could not be ended") || !strings.Contains(log, fmt.Sprint(old[0].ProcessId)) {
+				t.Errorf("restart.log: %s", log)
+			}
+			time.Sleep(3 * time.Second)
+			now := h.processes()
+			for _, p := range now {
+				if p.ProcessId != old[0].ProcessId && p.ProcessId != old[1].ProcessId {
+					t.Errorf("a second agent was started: %+v, was %+v", now, old)
+				}
+			}
+			if len(now) != 2 {
+				t.Errorf("the old agent is %+v, was %+v", now, old)
+			}
+			h.waitForNoTask(h.restartTask)
+			// The trace is not in the way of the next attempt, which can.
+			h.publish("retried")
+			h.mustRun("installed; restarting the running agent", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
+			h.waitForAgent(old)
+			h.checkCertificate(true)
+		})
+	}
+}
+
+// The service does not start again: nothing is there to be taken for it, and
+// the log has the reason.
+func TestWindowsReenrolStartFails(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	h.publish("unstarted")
+	h.render(helperPrefix("function Start-Service { Microsoft.PowerShell.Utility\\Write-Error 'fixture refusal' }\n" +
+		"function Start-Sleep { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds 100 }"))
+	h.mustRun("the agent will restart in a few seconds", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
+	waitFor(t, "a line in restart.log", 2*time.Minute, func() bool { return h.restartLog() != "" })
+	if log := h.restartLog(); !strings.Contains(log, "did not start again") || !strings.Contains(log, "fixture refusal") {
+		t.Errorf("restart.log: %s", log)
+	}
+}
+
+// Two re-enrolments whose restarts overlap. The first is held after its first
+// look at the agent it started, or in the middle of stopping the old one; it is
+// let go as soon as the second is registered but not started, or is running.
+func TestWindowsReenrolOverlapping(t *testing.T) {
+	for _, when := range []string{"second registered", "second running", "both stopping"} {
+		t.Run(when, func(t *testing.T) {
+			h := newWinHarness(t, "system")
+			h.freshInstall()
+			held, gate := filepath.Join(h.dir, "held"), filepath.Join(h.dir, "gate")
+			h.publish("overlap-first")
+			// Only the sleeps of the phase in question are held. With Stop-Service
+			// there would be nothing left to wait for while stopping.
+			phase, extra := "Seconds", ""
+			if when == "both stopping" {
+				phase, extra = "Milliseconds", "function Stop-Service {}\n"
+			}
+			h.render(helperPrefix(extra + fmt.Sprintf(`function Start-Sleep($Seconds, $Milliseconds) {
+    if ($%s) {
+        Set-Content -LiteralPath '%s' -Value x
+        for ($n = 0; $n -lt 900 -and -not (Test-Path -LiteralPath '%s'); $n++) { [Threading.Thread]::Sleep(100) }
+    }
+    if ($Seconds) { [Threading.Thread]::Sleep(1000 * $Seconds) } else { [Threading.Thread]::Sleep($Milliseconds) }
+}`, phase, held, gate)))
+			h.mustRun("the agent will restart in a few seconds", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
+			waitFor(t, "the first restart to be held", 2*time.Minute, func() bool { _, err := os.Stat(held); return err == nil })
+
+			h.publish("overlap-second")
+			open := fmt.Sprintf("Set-Content -LiteralPath '%s' -Value x", gate)
+			if when == "second registered" {
+				h.render("$realTry = ${function:Try-ScheduleRestart}\nfunction Try-ScheduleRestart { $r = & $realTry; " + open + "; $r }")
+			} else {
+				h.render(helperPrefix(open))
+			}
+			h.mustRun("the agent will restart in a few seconds", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
+			waitFor(t, "the second restart", 2*time.Minute, func() bool { _, err := os.Stat(gate); return err == nil })
+
+			// Until both are through: the later one may still be waiting.
+			waitFor(t, "both restarts to finish", 4*time.Minute, func() bool {
+				return powershell(t, "@(Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe' AND ProcessId <> $PID AND CommandLine LIKE '%-EncodedCommand%'\").Count") == "0" &&
+					!h.hasTask(h.restartTask)
+			})
+			h.waitForAgent(nil)
+			h.checkCertificate(true)
+			if log := h.restartLog(); log != "" {
+				t.Errorf("a restart reported a failure: %s", log)
+			}
+		})
 	}
 }
 
@@ -641,6 +854,68 @@ func TestWindowsUninstallStateIsJunction(t *testing.T) {
 	h.mustRun("removed.", "-Uninstall")
 }
 
+// The install directory of a user agent contains its state. If it is a link, so
+// is the way to the state, and what is behind it is left alone, in whichever
+// order the two are deleted.
+func TestWindowsUninstallInstallDirIsJunction(t *testing.T) {
+	const order = `    $problems += @(Remove-Tree $StateDir -LockDown:($Scope -eq 'system'))
+    $problems += @(Remove-Tree $InstallDir -LockDown:($Scope -eq 'system'))
+`
+	for _, swap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("swapped=%v", swap), func(t *testing.T) {
+			h := newWinHarness(t, "user")
+			target := newLinkedInstall(t)
+			if err := os.MkdirAll(filepath.Dir(h.install), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			junction(t, h.install, target.dir)
+			if swap {
+				data, err := os.ReadFile(h.installPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				script := strings.ReplaceAll(string(data), "\r\n", "\n")
+				if strings.Count(script, order) != 1 {
+					t.Fatal("the two deletions are not where they were")
+				}
+				first, second, _ := strings.Cut(order, "\n")
+				script = strings.Replace(script, order, second+first+"\n", 1)
+				if err := os.WriteFile(h.installPath, []byte(script), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out := h.mustRun("removed.", "-Uninstall")
+			if !strings.Contains(out, "what it points to is left alone") {
+				t.Errorf("not said: the target is left alone\n%s", out)
+			}
+			h.mustBeGone()
+			target.check(t)
+			target.checkKey(t)
+		})
+	}
+}
+
+// A directory that looks like a user's install, behind a link.
+func newLinkedInstall(t *testing.T) victim {
+	t.Helper()
+	v := newVictim(t)
+	if err := os.MkdirAll(filepath.Join(v.dir, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v.dir, "state", "agent_host_key"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v.acl = mustCommand(t, "icacls.exe", v.dir, "/T")
+	return v
+}
+
+func (v victim) checkKey(t *testing.T) {
+	t.Helper()
+	if data, err := os.ReadFile(filepath.Join(v.dir, "state", "agent_host_key")); err != nil || string(data) != "keep" {
+		t.Errorf("the state behind the link did not survive: %q, %v", data, err)
+	}
+}
+
 // A state directory somebody put there before any install.
 func TestWindowsUninstallPrecreatedState(t *testing.T) {
 	h := newWinHarness(t, "system")
@@ -755,12 +1030,22 @@ func TestWindowsUninstallInsideAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scope := range []string{"system", "user"} {
-		t.Run(scope, func(t *testing.T) {
-			dir := t.TempDir()
+	for _, name := range []string{"system", "user", "user-linked"} {
+		t.Run(name, func(t *testing.T) {
+			scope, _, linked := strings.Cut(name, "-")
+			// Processes are compared by path.
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			install, state := filepath.Join(dir, "multiSSH"), filepath.Join(dir, "multiSSH", "state")
 			if scope == "system" {
 				install, state = filepath.Join(dir, "programs", "multiSSH"), filepath.Join(dir, "multiSSH")
+			}
+			var target victim
+			if linked {
+				target = newLinkedInstall(t)
+				junction(t, install, target.dir)
 			}
 			for _, d := range []string{install, state} {
 				if err := os.MkdirAll(d, 0o700); err != nil {
@@ -770,7 +1055,7 @@ func TestWindowsUninstallInsideAgent(t *testing.T) {
 			bin, key := filepath.Join(install, "multissh-agent.exe"), filepath.Join(state, "agent_host_key")
 			installer, output := filepath.Join(dir, "install.ps1"), filepath.Join(dir, "output")
 			script := strings.Replace(powershellInstaller(t), "$env:ProgramFiles", "'"+filepath.Join(dir, "programs")+"'", 1)
-			for path, data := range map[string][]byte{bin: image, key: []byte("key"), installer: []byte(script)} {
+			for path, data := range map[string][]byte{bin: image, key: []byte("keep"), installer: []byte(script)} {
 				if err := os.WriteFile(path, data, 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -779,10 +1064,13 @@ func TestWindowsUninstallInsideAgent(t *testing.T) {
 			agent.Env = append(os.Environ(), "PSModulePath=", "ProgramData="+dir, "LOCALAPPDATA="+dir,
 				"MULTISSH_TEST_INSIDE="+installer, "MULTISSH_TEST_SCOPE="+scope, "MULTISSH_TEST_OUTPUT="+output)
 			agent.WaitDelay = 10 * time.Second
+			if linked {
+				target.acl = mustCommand(t, "icacls.exe", target.dir, "/T")
+			}
 			if err := agent.Start(); err != nil {
 				t.Fatal(err)
 			}
-			err := agent.Wait()
+			err = agent.Wait()
 			raw, _ := os.ReadFile(output)
 			out := strings.Join(strings.Fields(string(raw)), " ")
 			_, gone := os.Stat(key)
@@ -792,12 +1080,21 @@ func TestWindowsUninstallInsideAgent(t *testing.T) {
 				}
 				return
 			}
-			if agent.ProcessState.ExitCode() == 0 || !strings.Contains(out, "the keys are deleted") || gone == nil {
+			said := "the keys are deleted"
+			if linked {
+				said = "the keys are behind a link and are left alone"
+				target.checkKey(t)
+			}
+			if agent.ProcessState.ExitCode() == 0 || !strings.Contains(out, said) || (gone == nil) != linked {
 				t.Errorf("%v, key %v\n%s", err, gone, raw)
 			}
 			// The installer outlives the agent in this arrangement; let it.
 			for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); time.Sleep(time.Second) {
-				if _, err := os.Stat(install); err != nil {
+				if _, err := os.Lstat(install); err != nil {
+					if linked {
+						target.check(t)
+						target.checkKey(t)
+					}
 					return
 				}
 			}

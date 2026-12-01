@@ -62,6 +62,7 @@ type fakeManager struct {
 	settled time.Time // launchd: bootstrap fails before this
 
 	refuseJob bool
+	refuse    string // the agent's definition is refused, and how
 	requests  []string
 	atRestart map[string]string // every file, when the agent was first stopped
 	output    string
@@ -209,19 +210,22 @@ func (m *fakeManager) launchctl(args []string) bool {
 			go cmd.Wait()
 			return true
 		}
-		if m.loaded != nil {
+		if m.loaded != nil || m.refuse == "bootstrap" || m.refuse == "silently" {
 			return false
 		}
 		// ProgramArguments, without the label and the two log paths.
 		m.loaded, m.enabled = strings[1:len(strings)-2], true
 		m.start()
 	case "bootout":
-		if args[1] != domain+"/"+label || m.loaded == nil {
+		if args[1] != domain+"/"+label || m.loaded == nil || m.refuse == "bootout" {
 			return false
 		}
 		m.stop()
 		m.loaded = nil
 		m.settled = time.Now().Add(1500 * time.Millisecond)
+	case "load":
+		// As the real one: says yes and does not mean it.
+		return m.refuse == "silently"
 	default:
 		return false
 	}
@@ -438,20 +442,34 @@ func (h *reenrolHarness) pid() int {
 // install runs the installer, piped as from curl, outside of the agent.
 func (h *reenrolHarness) install(args ...string) string {
 	h.t.Helper()
+	out, err := h.tryInstall(args...)
+	if err != nil {
+		h.t.Fatalf("installer: %v\n%s", err, out)
+	}
+	return out
+}
+
+func (h *reenrolHarness) tryInstall(args ...string) (string, error) {
+	h.t.Helper()
 	cmd := exec.Command("sh", append([]string{"-s", "--", "-y"}, args...)...)
 	script, err := os.ReadFile(h.script)
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	cmd.Stdin, cmd.Env = bytes.NewReader(script), h.env()
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		h.t.Fatalf("installer: %v\n%s", err, out)
-	}
+	out, runErr := cmd.CombinedOutput()
 	if err := os.WriteFile(h.log, out, 0o644); err != nil {
 		h.t.Fatal(err)
 	}
-	return string(out)
+	return string(out), runErr
+}
+
+// stubTool puts a command in front of the machine's own.
+func (h *reenrolHarness) stubTool(name, body string) {
+	h.t.Helper()
+	if err := os.WriteFile(filepath.Join(h.stub, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 // installThroughAgent has the running agent do it, so that the installer dies
@@ -641,6 +659,100 @@ func TestReenrolWithoutLaunchdJob(t *testing.T) {
 	h.install("--reenroll")
 	h.waitForNewAgent(old, "new build")
 	h.checkOrder()
+}
+
+// launchd goes on refusing the new definition after the old one is gone, or the
+// old one will not go. Nobody is watching, so a log says so, and nothing that is
+// needed to try again is deleted.
+func TestReenrolLaunchdKeepsRefusing(t *testing.T) {
+	// The harness restores what it found, which is this for all of them.
+	umask := syscall.Umask(0o022)
+	t.Cleanup(func() { syscall.Umask(umask) })
+	for _, scope := range []string{"user", "system"} {
+		for _, refuse := range []string{"bootstrap", "silently", "bootout"} {
+			for _, job := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s-%s-job=%v", scope, refuse, job), func(t *testing.T) {
+					t.Parallel()
+					h := newReenrolHarness(t, "darwin", scope, false)
+					h.stubTool("sleep", "PATH=/bin:/usr/bin; exec sleep 0.05\n")
+					old := h.freshInstall()
+					h.manager.Lock()
+					h.manager.refuse, h.manager.refuseJob = refuse, !job
+					h.manager.Unlock()
+					h.install("--reenroll")
+					var log []byte
+					for deadline := time.Now().Add(45 * time.Second); !strings.Contains(string(log), "to try again"); time.Sleep(50 * time.Millisecond) {
+						if time.Now().After(deadline) {
+							h.manager.Lock()
+							requests := slices.Clone(h.manager.requests)
+							h.manager.Unlock()
+							t.Fatalf("restart.log: %q; pid %d, was %d; requests %q", log, h.pid(), old, requests)
+						}
+						log, _ = os.ReadFile(filepath.Join(h.state, "restart.log"))
+					}
+					want := "could not be loaded"
+					if refuse == "bootout" {
+						want = "still running"
+					}
+					if !strings.Contains(string(log), want) {
+						t.Errorf("restart.log: %s", log)
+					}
+					if pid := h.pid(); (pid == old) != (refuse == "bootout") || (pid != 0 && pid != old) {
+						t.Errorf("running is pid %d, was %d", pid, old)
+					}
+
+					// What the log says works once launchd is in a better mood.
+					h.manager.Lock()
+					h.manager.refuse, h.manager.refuseJob = "", false
+					h.manager.Unlock()
+					_, retry, _ := strings.Cut(string(log), "to try again: ")
+					cmd := exec.Command("sh", "-c", retry)
+					cmd.Env = h.env()
+					if out, err := cmd.CombinedOutput(); err != nil {
+						t.Fatalf("%s: %v\n%s", retry, err, out)
+					}
+					h.waitForNewAgent(old, "new build")
+					job := filepath.Join(h.state, "restart.plist")
+					for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+						if _, err := os.Stat(job); err != nil {
+							break
+						}
+						if time.Now().After(deadline) {
+							t.Fatal("the job's plist outlived its success")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// A plist launchd cannot read is found out while the old agent is running, and
+// leaves it running.
+func TestReenrolChecksThePlistFirst(t *testing.T) {
+	h := newReenrolHarness(t, "darwin", "user", false)
+	old := h.freshInstall()
+	h.stubTool("plutil", "echo \"$2: fixture says no\"\nexit 1\n")
+	out, err := h.tryInstall("--reenroll")
+	if err == nil || !strings.Contains(out, "the running agent was left alone") ||
+		!strings.Contains(out, h.unit+": fixture says no") || strings.Contains(out, "restarting") {
+		t.Errorf("unexpected result: %v\n%s", err, out)
+	}
+	time.Sleep(4 * time.Second)
+	if h.pid() != old {
+		t.Errorf("the running agent is pid %d, was %d", h.pid(), old)
+	}
+	h.manager.Lock()
+	requests := slices.Clone(h.manager.requests)
+	h.manager.Unlock()
+	for _, request := range requests {
+		if strings.HasPrefix(request, "bootout") {
+			t.Errorf("launchctl %s", request)
+		}
+	}
+	h.stubTool("plutil", "exit 0\n")
+	h.install("--reenroll")
+	h.waitForNewAgent(old, "new build")
 }
 
 // The same on the machine's own systemd, for a disposable machine such as a CI
