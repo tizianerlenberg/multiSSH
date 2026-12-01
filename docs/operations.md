@@ -39,7 +39,11 @@ install directory. A run that finds another one under way waits up to four
 minutes and then gives up without having changed anything. A signed self-update
 takes no part in this. On Linux and macOS the lock needs `flock` or `perl`;
 without either there is none. A re-enrolment that the proxy refuses leaves the
-installed binary and the one before it as they were.
+installed binary and the one before it as they were. Once the proxy has accepted
+it, the certificate, the service definition and the binary are not replaced as
+one: if a late step fails (a full disk, a file that cannot be renamed) the run
+reports failure, the running agent is left alone, and running the installer
+again repairs it.
 Set startup
 options at enrolment by passing `--update-channel=beta` or `--no-self-update`
 to `install.sh`. On an existing Linux or macOS install, edit the systemd unit

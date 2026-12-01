@@ -403,7 +403,9 @@ The operational properties:
   An uninstall takes no lock, on purpose: it is an explicit removal, and a lock
   held in a directory that is not trusted must not be in its way
 - a re-enrolment that is refused after its download leaves the binary there was
-  and its `.prev`, and a restart still to come from an earlier one starts that
+  and its `.prev`, and a restart still to come from an earlier one starts that.
+  On macOS a plist is checked before it replaces the old one, with a stand-in
+  for `plutil`
 - on Windows CI, with the real agent: re-enrolment restarts the service and
   replaces the scheduled task of an older system install, both with the one-shot
   task and without it; the new agent signs in with the new certificate; an old
@@ -411,7 +413,9 @@ The operational properties:
   and installations take turns, and a restart that comes late leaves the task of
   a later one alone and opens nothing in a system agent's state directory,
   also when that is exchanged for a junction after its check; only
-  administrators have access to the lock of a system agent; system state with the ACL an older installer left is
+  administrators have access to the lock of a system agent, and a lock or a
+  download left with more access is refused or replaced; a binary that cannot
+  be replaced is put back; system state with the ACL an older installer left is
   refused, uninstalled and followed by an install with a new key; the uninstall
   does not read a manifest, does not follow a junction, symlink or hard link in
   or in place of the state directory, or in place of a user's install directory, and does not report success while

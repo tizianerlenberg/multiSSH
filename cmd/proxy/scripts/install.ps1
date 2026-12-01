@@ -184,7 +184,7 @@ function Get-Manifest {
 #
 # What was read before has to be read again after. The restart processes take
 # the same lock, and nothing waits for them while holding it.
-# Assert-Program ends the script over a directory that is a link, or that others
+# Assert-Program ends the script over a file or directory that is a link, or that others
 # own or have any of these rights to.
 function Assert-Program($path, $rights) {
     $sid = [Security.Principal.SecurityIdentifier]
@@ -215,6 +215,8 @@ function Initialize-LockDir {
     Assert-Program $InstallDir 0x500D0156
     New-ProtectedDirectory $LockDir 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
     Assert-Program $LockDir -1
+    # Files from before may have an ACL of their own.
+    Get-ChildItem -LiteralPath $LockDir -Force | ForEach-Object { Assert-Program $_.FullName -1 }
 }
 
 $script:StateLock = $null
@@ -650,6 +652,8 @@ function Download-Binary {
     if (-not (Expected-Hash)) { Die 'the proxy has no agent build for windows-amd64' }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Write-Host "downloading agent $Version for windows-amd64"
+    # Written over, a file left here would keep its ACL.
+    if (Get-Item -LiteralPath "$Binary.new" -Force -ErrorAction SilentlyContinue) { Remove-Item -LiteralPath "$Binary.new" -Force }
     Invoke-WebRequest -Uri "$BaseUrl/dist/windows-amd64" -OutFile "$Binary.new" -UseBasicParsing
     Assert-Download
     # It is run once from here, see Install-Binary.
@@ -667,6 +671,8 @@ function Download-Binary {
 # cannot leave the machine with no agent at all.
 function Install-Binary {
     Assert-Download
+    $parked = $null
+    $aside = $false
     if (Test-Path $Binary) {
         # Whatever is already at .prev may be the image of a process that is
         # still running -- an update whose restart did not take leaves exactly
@@ -677,11 +683,19 @@ function Install-Binary {
         # whole update with it.
         if (Test-Path "$Binary.prev") {
             $parked = "$Binary.prev." + (Get-Date -Format 'yyyyMMddHHmmss')
-            Move-Item -Force "$Binary.prev" $parked -ErrorAction SilentlyContinue
+            try { Move-Item -Force "$Binary.prev" $parked }
+            catch { Die "could not move $Binary.prev out of the way; the binary was not replaced: $_" }
         }
-        Move-Item -Force $Binary "$Binary.prev"
     }
-    Move-Item -Force "$Binary.new" $Binary
+    try {
+        if (Test-Path $Binary) { Move-Item -Force $Binary "$Binary.prev"; $aside = $true }
+        Move-Item -Force "$Binary.new" $Binary
+    } catch {
+        $problem = $_
+        if ($aside) { Move-Item "$Binary.prev" $Binary }
+        if ($parked) { Move-Item $parked "$Binary.prev" }
+        Die "could not replace the binary; the one before is back in place: $problem"
+    }
 
     # Tidy up parked copies that nothing holds open any more. Failures are
     # expected and ignored: one of them is probably still running.

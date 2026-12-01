@@ -328,17 +328,20 @@ svc_enable() {
             # Needs root, so it is a request rather than a step; if it is
             # refused the install is still good, just only while logged in.
             if command -v loginctl >/dev/null 2>&1 && [ "$(exec 9>&-; loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
-                if ! loginctl enable-linger "$(id -un)" 2>/dev/null 9>&-; then
+                if ! loginctl enable-linger "$(exec 9>&-; id -un)" 2>/dev/null 9>&-; then
                     echo "note: this agent runs only while you are logged in."
                     echo "      to keep it running across logout and reboot:"
-                    echo "        sudo loginctl enable-linger $(id -un)"
+                    echo "        sudo loginctl enable-linger $(exec 9>&-; id -un)"
                 fi
             fi
             ;;
         darwin-*)
-            if command -v plutil >/dev/null 2>&1; then
-                plutil -lint "$PLIST" >&2 || return 1
+            # Beside the old one until then, which a restart still to come loads.
+            if command -v plutil >/dev/null 2>&1 && ! plutil -lint "$PLIST.new" >&2; then
+                rm -f "$PLIST.new"
+                return 1
             fi
+            mv -f "$PLIST.new" "$PLIST" || return 1
             ;;
     esac
 }
@@ -534,7 +537,7 @@ if [ "$MODE" = uninstall ]; then
     case "$OS-$SCOPE" in
         linux-system) rm -f /etc/systemd/system/multissh-agent.service ;;
         linux-user)   rm -f "$HOME/.config/systemd/user/multissh-agent.service" ;;
-        darwin-*)     rm -f "$PLIST" ;;
+        darwin-*)     rm -f "$PLIST" "$PLIST.new" ;;
     esac
     echo "removed."
     svc_stop
@@ -877,7 +880,7 @@ EOF
   <key>StandardErrorPath</key><string>$(printf '%s' "$STATE/agent.log" | xml_escape)</string>
 </dict></plist>
 EOF
-        } > "$PLIST"
+        } > "$PLIST.new"
         ;;
 esac
 

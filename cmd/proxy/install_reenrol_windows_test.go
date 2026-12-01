@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1002,7 +1004,8 @@ func TestWindowsReenrolRefusedKeepsBinary(t *testing.T) {
 }
 
 // Nobody but administrators can hold the lock of a system agent, or put anything
-// where it is, and an installer does not use an install directory where they can.
+// where it is, and an installer does not use an install directory where they can,
+// nor a lock that was left there for them to hold.
 func TestWindowsReenrolLockDirectory(t *testing.T) {
 	h := newWinHarness(t, "system")
 	h.freshInstall()
@@ -1018,10 +1021,12 @@ func TestWindowsReenrolLockDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.publish("writable")
-	for _, dir := range []string{h.install, h.lockDir()} {
-		mustCommand(t, "icacls.exe", dir, "/grant", "*S-1-5-32-545:(W)")
+	for _, c := range []struct{ path, right string }{
+		{h.install, "W"}, {h.lockDir(), "W"}, {filepath.Join(h.lockDir(), "restart.lock"), "R"},
+	} {
+		mustCommand(t, "icacls.exe", c.path, "/grant", "*S-1-5-32-545:("+c.right+")")
 		h.mustRefuse("nothing was changed", strings.Fields(reenrolArgs)...)
-		mustCommand(t, "icacls.exe", dir, "/remove:g", "*S-1-5-32-545")
+		mustCommand(t, "icacls.exe", c.path, "/remove:g", "*S-1-5-32-545")
 		if now, err := os.ReadFile(h.bin); err != nil || !bytes.Equal(now, image) {
 			t.Errorf("the refused installation changed the binary (%v)", err)
 		}
@@ -1031,6 +1036,93 @@ func TestWindowsReenrolLockDirectory(t *testing.T) {
 	h.waitForAgent(nil)
 	h.mustRun("removed.", "-Uninstall")
 	h.mustBeGone()
+}
+
+// A download left by an earlier run is not written over: whoever its ACL lets
+// write to it would otherwise have that right to what is run and installed.
+func TestWindowsReenrolLeftoverDownload(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	old := h.processes()
+	if err := os.WriteFile(h.bin+".new", []byte("leftover"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustCommand(t, "icacls.exe", h.bin+".new", "/grant", "*S-1-5-32-545:(M)")
+	h.publish("second")
+	h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+	// What is explicit came with the file, the directory's own is inherited.
+	if rules := strings.TrimSpace(powershell(t, "(Get-Acl -LiteralPath '"+h.bin+"').GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]).IdentityReference.Value")); rules != "" {
+		t.Errorf("the binary has the ACL of the leftover: %s", rules)
+	}
+	h.waitForHelpers()
+	h.waitForAgent(old)
+}
+
+// A swap that fails halfway is undone, so there is always a binary, and one that
+// cannot park .prev does not begin.
+func TestWindowsReenrolFailedSwap(t *testing.T) {
+	h := newWinHarness(t, "user")
+	h.freshInstall()
+	old := h.processes()
+	if err := os.WriteFile(h.bin+".prev", []byte("previous"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := func() map[string]string {
+		found := map[string]string{}
+		names, err := filepath.Glob(h.bin + "*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			// A download still held cannot be removed.
+			if name != h.bin+".new" && !strings.HasSuffix(name, ".update-lock") {
+				data, _ := os.ReadFile(name)
+				found[name] = string(data)
+			}
+		}
+		return found
+	}
+	before, build, proxies := files(), h.build, h.proxies
+	// Held without FILE_SHARE_DELETE between the last refusal there can be and
+	// the swap.
+	held := func(suffix string) string {
+		return "$realDefinition = ${function:Set-AgentDefinition}\n" +
+			"function Set-AgentDefinition($a) { & $realDefinition $a; $script:held = [IO.File]::Open(\"$Binary" + suffix + "\", 'Open', 'Read', 'Read') }\n"
+	}
+	for _, c := range []struct{ name, override, want string }{
+		{"held download", held(".new"), "could not replace the binary"},
+		{"held binary", held(""), "could not replace the binary"},
+		{"held .prev", held(".prev"), "the binary was not replaced"},
+		// Not parked, but free to be written over.
+		{"parking fails", `function Move-Item {
+    [CmdletBinding()]param([switch]$Force, [Parameter(Position = 0)]$Path, [Parameter(Position = 1)]$Destination, $LiteralPath)
+    if ($Destination -like '*.prev.*') { $PSCmdlet.WriteError((New-Object Management.Automation.ErrorRecord ([IO.IOException]'fixture refusal'), 'x', 'WriteError', $null)); return }
+    Microsoft.PowerShell.Management\Move-Item @PSBoundParameters
+}
+`, "the binary was not replaced"},
+	} {
+		h.publish("refused")
+		h.render(c.override)
+		out, err := h.run(strings.Fields(reenrolArgs)...)
+		if err == nil || !strings.Contains(strings.Join(strings.Fields(out), " "), c.want) {
+			t.Errorf("%s: wanted a failure with %q, got %v\n%s", c.name, c.want, err, out)
+		}
+		now := files()
+		if !maps.Equal(now, before) {
+			t.Fatalf("%s: the failed swap left %q, was %q", c.name, slices.Sorted(maps.Keys(now)), slices.Sorted(maps.Keys(before)))
+		}
+		if exists(h.bin + ".new")() {
+			os.Remove(h.bin + ".new")
+		}
+		h.sameAgent("after the failed swap", old)
+	}
+	// Running the installer again repairs it.
+	h.build, h.proxies = build, proxies
+	h.publish("repaired")
+	h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+	h.waitForHelpers()
+	h.waitForAgent(old)
+	h.checkCertificate(true)
 }
 
 // Run in a shell that lives on, the lock ends with the script.
@@ -1337,8 +1429,10 @@ func TestWindowsUninstallReportsFailure(t *testing.T) {
 
 // Directories below the state are exchanged for junctions, as fast as it goes,
 // while it is being deleted. Whether the deletion gets to its end is open; that
-// it stays inside is not. Nothing is shown unless directories were exchanged, so
-// each deletion is repeated for a while and the exchanges meanwhile are counted.
+// it stays inside is not. The deletion is called again and again for a while, and
+// the exchanges during all of these calls are counted: that some fell into one
+// particular traversal, or into one that still had something to delete, is not
+// shown.
 func TestWindowsUninstallRacingJunctions(t *testing.T) {
 	h := newWinHarness(t, "system")
 	deleting := filepath.Join(h.dir, "deleting")
@@ -1391,9 +1485,9 @@ function Remove-Tree([string]$path, [switch]$LockDown) {
 		during.Store(0)
 		waitFor(t, "directories being exchanged", time.Minute, func() bool { return before.Load() > 0 })
 		out, err := h.run("-Uninstall")
-		t.Logf("%d exchanges before and %d during the deletion; uninstall: %v\n%s", before.Load(), during.Load(), err, out)
+		t.Logf("%d exchanges before and %d during the repeated calls of the deletion; uninstall: %v\n%s", before.Load(), during.Load(), err, out)
 		if during.Load() == 0 {
-			t.Fatal("nothing was exchanged during the deletion")
+			t.Fatal("nothing was exchanged during the repeated calls of the deletion")
 		}
 		target.check(t)
 	}

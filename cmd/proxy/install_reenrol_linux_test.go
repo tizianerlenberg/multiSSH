@@ -786,9 +786,18 @@ func TestReenrolChecksThePlistFirst(t *testing.T) {
 	h := newReenrolHarness(t, "darwin", "user", false)
 	old := h.freshInstall()
 	h.stubTool("plutil", "echo \"$2: fixture says no\"\nexit 1\n")
+	plist, _ := os.ReadFile(h.unit)
+	h.proxies = "ws://127.0.0.1:1/refused"
+	h.publish("new build")
 	out, err := h.tryInstall("--reenroll")
+	if now, _ := os.ReadFile(h.unit); len(plist) == 0 || !bytes.Equal(now, plist) {
+		t.Error("the refused plist is where a restart still to come loads it")
+	}
+	if _, err := os.Stat(h.unit + ".new"); err == nil {
+		t.Error("the refused plist was left behind")
+	}
 	if err == nil || !strings.Contains(out, "the running agent was left alone") ||
-		!strings.Contains(out, h.unit+": fixture says no") || strings.Contains(out, "restarting") {
+		!strings.Contains(out, h.unit+".new: fixture says no") || strings.Contains(out, "restarting") {
 		t.Errorf("unexpected result: %v\n%s", err, out)
 	}
 	if image, _ := os.ReadFile(filepath.Join(h.bin, "multissh-agent")); !bytes.HasSuffix(image, []byte("old build")) {
@@ -1050,6 +1059,8 @@ func TestInstallerLockEndsDespiteAHangingCommand(t *testing.T) {
 	for _, c := range []struct{ goos, tool, args string }{
 		{"linux", "systemctl", "--user is-active"}, {"linux", "systemctl", "--user daemon-reload"},
 		{"linux", "loginctl", "show-user"}, {"linux", "loginctl", "enable-linger"},
+		// Only once loginctl has answered, so that it is the argument of enable-linger.
+		{"linux", "id", "-un"},
 		{"darwin", "launchctl", "print"}, {"darwin", "launchctl", "bootstrap"},
 	} {
 		t.Run(c.tool+" "+c.args, func(t *testing.T) {
@@ -1060,10 +1071,17 @@ func TestInstallerLockEndsDespiteAHangingCommand(t *testing.T) {
 			if c.tool == "loginctl" {
 				h.stubTool(c.tool, "echo no\n")
 			}
+			asked := ""
+			if c.tool == "id" {
+				answered := filepath.Join(h.dir, "answered")
+				h.stubTool("loginctl", "echo no; : > '"+answered+"'\n")
+				h.stubTool("id", "PATH=/bin:/usr/bin; exec id \"$@\"\n")
+				asked = "[ -e '" + answered + "' ] && "
+			}
 			if err := os.Rename(filepath.Join(h.stub, c.tool), real); err != nil {
 				t.Fatal(err)
 			}
-			h.stubTool(c.tool, "case \"$*\" in '"+c.args+"'*) if mkdir '"+held+"' 2>/dev/null; then\n"+
+			h.stubTool(c.tool, "case \"$*\" in '"+c.args+"'*) if "+asked+"mkdir '"+held+"' 2>/dev/null; then\n"+
 				"while [ ! -e '"+gate+"' ]; do sleep 0.05; done; exit 1\nfi;; esac\nexec '"+real+"' \"$@\"\n")
 			first, _ := h.start("--reenroll")
 			h.waitFor("the command to hang", func() bool { _, err := os.Stat(held); return err == nil })
