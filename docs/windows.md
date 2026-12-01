@@ -59,6 +59,10 @@ registered, a running service is ended and its manager starts it again. Task
 Scheduler would not, so a user agent, or one being migrated, is restarted by a
 detached process instead, and left alone with an error if that fails too.
 
+If that restart does not end the old agent it starts nothing beside it. This, and
+an agent that does not start again, leave a line in `restart.log` in the state
+directory.
+
 See [Update trust](operations.md#update-trust) for signed update checks and
 migration from older management scripts.
 
@@ -79,7 +83,9 @@ the scheduled tasks and the two directories of its scope, all by the fixed names
 above, so it also works on state the installer refuses, and on a state directory
 without a manifest that something else put there (a fresh install refuses that
 one until it is moved aside or uninstalled). Links are deleted as links, never
-followed. It prints `removed.` only when all of it is gone, and otherwise what
+followed. That includes the install directory, which holds a user agent's state:
+if it is a link, its target is left alone, keys included, and the uninstall says
+so. It prints `removed.` only when all of it is gone, and otherwise what
 is left and why.
 
 Run it from outside the agent it removes. A system uninstall started in a

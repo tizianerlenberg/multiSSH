@@ -31,6 +31,8 @@ in the running agent. Pass `--reenroll` on POSIX or `-Reenroll` on Windows to
 enrol again while keeping the host key and machine name. That restarts the
 agent as its last step, after every file is written and everything is printed,
 so it can be run through the agent itself; the session ends with the restart.
+On macOS and Windows a restart that fails after the session has ended leaves a
+line in `restart.log` in the state directory.
 Set startup
 options at enrolment by passing `--update-channel=beta` or `--no-self-update`
 to `install.sh`. On an existing Linux or macOS install, edit the systemd unit

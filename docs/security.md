@@ -392,13 +392,17 @@ The operational properties:
   restarted: the process runs the new binary with the new arguments, and nothing
   stops the old one before the last file is written. Run as a child of the agent
   it restarts, for Linux and macOS in both scopes against stand-ins for
-  `systemctl` and `launchctl`, and in CI on a real systemd in both scopes
+  `systemctl` and `launchctl`, and in CI on a real systemd in both scopes. The
+  stand-in for `launchctl` also goes on refusing: an unreadable plist leaves the
+  old agent running, and a later failure leaves a log and a way to try again
 - on Windows CI, with the real agent: re-enrolment restarts the service and
   replaces the scheduled task of an older system install, both with the one-shot
-  task and without it; system state with the ACL an older installer left is
+  task and without it; the new agent signs in with the new certificate; an old
+  agent that cannot be ended is not taken for the new one; overlapping
+  re-enrolments end with the last one's agent; system state with the ACL an older installer left is
   refused, uninstalled and followed by an install with a new key; the uninstall
   does not read a manifest, does not follow a junction, symlink or hard link in
-  or in place of the state directory, and does not report success while
+  or in place of the state directory, or in place of a user's install directory, and does not report success while
   something is left
 - `/healthz` reports without naming a single target
 - a withdrawn enrolment password stops working on reload, and a corrupt

@@ -367,6 +367,22 @@ function Test-AgentActive {
 # then start the service or task until it has taken. It contains everything it
 # needs. It used to run the saved manage.ps1 with -StartOnly, and that copy is
 # whatever the last successful download of it left behind.
+#
+# It unregisters the one-shot task first, not last. A running instance goes on
+# without its task, and the name is shared: a task that is found there later
+# belongs to a newer re-enrolment and has yet to run. If that one is registered
+# a moment before this, nothing is lost, because its definition of the agent was
+# written before, and this has not started anything yet.
+#
+# Two of them take turns, so that the second ends what the first started. The
+# lock is a file in the state directory, which nobody else can open; a named
+# mutex could be held by any local user. It may be deleted meanwhile, so an
+# uninstall is not in anybody's way.
+#
+# Everything found while stopping is old, including a worker the old supervisor
+# started in between. With any of it left nothing is started beside it, and
+# nothing of it is taken for the new agent. The log is the only trace of a
+# failure: nobody is watching.
 function Get-RestartCommand {
     $q = { param($text) $text.Replace("'", "''") }
     if ($Scope -eq 'system') {
@@ -378,25 +394,48 @@ function Get-RestartCommand {
     }
     return @"
 `$ErrorActionPreference = 'SilentlyContinue'
+Unregister-ScheduledTask -TaskName '$(& $q $RestartTaskName)' -Confirm:`$false
 `$binary = '$(& $q $Binary)'
+`$state = '$(& $q $StateDir)'
+function Fail(`$m) {
+    "`$(Get-Date -Format s) restart: `$m" | Add-Content -LiteralPath "`$state\restart.log" -Encoding UTF8
+    exit 1
+}
 function Find-Agent {
     Get-Process -Name 'multissh-agent*' | Where-Object {
         `$_.Path -and (`$_.Path -eq `$binary -or `$_.Path.StartsWith("`$binary.", [StringComparison]::OrdinalIgnoreCase))
     }
 }
+`$lock = `$null
+for (`$i = 0; `$i -lt 240 -and -not `$lock; `$i++) {
+    try { `$lock = [IO.File]::Open("`$state\restart.lock", 'OpenOrCreate', 'ReadWrite', 'Delete') }
+    catch {
+        if (-not (Test-Path -LiteralPath `$state)) { exit 1 }
+        Start-Sleep -Seconds 1
+    }
+}
+if (-not `$lock) { Fail 'another restart did not finish, or the lock cannot be opened; the agent was left alone' }
+`$known = @{}
+`$left = @(Find-Agent)
+`$left | ForEach-Object { `$known[`$_.Id] = `$_; [void]`$_.Handle }
 $stop
 for (`$i = 0; `$i -lt 120; `$i++) {
-    `$old = @(Find-Agent)
-    if (`$old.Count -eq 0) { break }
-    `$old | Stop-Process -Force
+    Find-Agent | Where-Object { -not `$known[`$_.Id] -or `$known[`$_.Id].HasExited } |
+        ForEach-Object { `$known[`$_.Id] = `$_; [void]`$_.Handle }
+    `$left = @(`$known.Values | Where-Object { -not `$_.HasExited })
+    if (`$left.Count -eq 0) { break }
+    `$left | Stop-Process -Force
     Start-Sleep -Milliseconds 250
+}
+if (`$left.Count -gt 0) {
+    Fail "the old agent (process `$(`$left.Id -join ', ')) could not be ended, so the new one was not started. Restart the machine, or run the installer with -Reenroll again."
 }
 for (`$i = 0; `$i -lt 60; `$i++) {
     $start
     Start-Sleep -Seconds 1
-    if (@(Find-Agent).Count -gt 0) { break }
+    if (@(Find-Agent | Where-Object { `$_.Path -eq `$binary }).Count -gt 0) { exit 0 }
 }
-Unregister-ScheduledTask -TaskName '$(& $q $RestartTaskName)' -Confirm:`$false
+Fail "the agent was stopped, but did not start again: `$(`$Error[0])"
 "@
 }
 
@@ -412,6 +451,7 @@ function Try-ScheduleRestart {
         # The defaults would not start it on battery power.
         $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -MultipleInstances Parallel `
             -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 
         if ($Scope -eq 'system') {
@@ -624,8 +664,11 @@ function Write-KeyFile($path, $content) {
 # followed junctions without anybody exchanging anything. takeown and icacls
 # have the same problem with ownership and permissions.
 #
-# So everything below is done on handles. The parent of the directory is opened
-# once; every entry is opened relative to the handle of the directory it is in,
+# So everything below is done on handles. A directory of the system's or of the
+# user's profile is opened once, by path, and everything else starts from there:
+# a user's state is inside the install directory, which may itself be a link, and
+# what is behind it is not ours to delete. Every entry, on the way there as much
+# as below, is opened relative to the handle of the directory it is in,
 # by its single name, as itself (a link is never followed) and with
 # OBJ_DONT_REPARSE, so that a directory turned into a junction while we hold it
 # makes the open fail rather than lead elsewhere. A link is deleted as a link.
@@ -835,18 +878,37 @@ public static class MultisshRemover {
         return null;
     }
 
-    // Removes parent\name and everything below it. Empty when it is all gone.
-    public static string[] Remove(string parent, string name, bool lockDown) {
+    // Removes trusted\names[0]\...\names[n] and everything below it. Empty when it
+    // is all gone, or is not there, which includes being behind a link.
+    public static string[] Remove(string trusted, string[] names, bool lockDown) {
         List<string> problems = new List<string>();
-        string path = parent.TrimEnd('\\') + "\\" + name;
+        string path = trusted.TrimEnd('\\');
         waits = 0;
         EnablePrivileges();
-        IntPtr root = CreateFileW(parent, List | ReadAttributes | Synchronize, ShareAll, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        IntPtr root = CreateFileW(trusted, List | ReadAttributes | Synchronize, ShareAll, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
         if (root == new IntPtr(-1)) {
             int error = Marshal.GetLastWin32Error();
-            if (error != 2 && error != 3) problems.Add(parent + ": " + Message(error));
+            if (error != 2 && error != 3) problems.Add(trusted + ": " + Message(error));
             return problems.ToArray();
         }
+        string name = names[names.Length - 1];
+        for (int i = 0; i < names.Length - 1; i++) {
+            IntPtr next;
+            path += "\\" + names[i];
+            int error = Open(root, names[i], List | ReadAttributes, 0x1 /* FILE_DIRECTORY_FILE */, 0x40, out next);
+            CloseHandle(root);
+            // Not there, or not a directory, or a link at that very moment.
+            if (error == 2 || error == 3 || error == 267 || error == 4395) return problems.ToArray();
+            if (error != 0) {
+                problems.Add(path + ": " + Message(error));
+                return problems.ToArray();
+            }
+            root = next;
+            uint found;
+            try { found = Attributes(root); } catch { CloseHandle(root); throw; }
+            if ((found & 0x400) != 0) { CloseHandle(root); return problems.ToArray(); }
+        }
+        path += "\\" + name;
         // A stack of our own: somebody else chose how deep this goes.
         Stack<Dir> stack = new Stack<Dir>();
         try {
@@ -912,8 +974,18 @@ function Initialize-Remover {
 # Remove-Tree deletes a directory, or the link in its place, and returns what
 # it could not delete. -LockDown is for the system scope: a user could not undo
 # it if the deletion stopped half way.
+#
+# Only what is above the install and the state directory is taken as it is.
 function Remove-Tree([string]$path, [switch]$LockDown) {
-    return [MultisshRemover]::Remove((Split-Path -Parent $path), (Split-Path -Leaf $path), [bool]$LockDown)
+    $trusted = if ($Scope -eq 'user') { $env:LOCALAPPDATA } else { Split-Path -Parent $path }
+    $trusted = $trusted.TrimEnd('\')
+    $names = [string[]]$path.Substring($trusted.Length).Trim('\').Split('\')
+    return [MultisshRemover]::Remove("$trusted\", $names, [bool]$LockDown)
+}
+
+function Test-Link($path) {
+    try { return [bool]([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) }
+    catch { return $false }
 }
 
 # Whether anything has this name, including a link to nowhere, which Test-Path
@@ -1025,6 +1097,9 @@ if ($Uninstall) {
     Write-Host "will remove:"
     Write-Host "  $InstallDir"
     Write-Host "  $StateDir  (host key, certificate)"
+    foreach ($path in $InstallDir, $StateDir) {
+        if (Test-Link $path) { Write-Host "  note: $path is a link; what it points to is left alone, keys included" }
+    }
     if ($service) { Write-Host "  service '$ServiceName'" }
     if ($task) { Write-Host "  scheduled task '$TaskName'" }
     if (-not $Yes) {
@@ -1039,8 +1114,11 @@ if ($Uninstall) {
     if ($inside) {
         # The keys go while this script is certain to be running. The log is
         # open in the agent, and the binary is the agent.
+        $linked = (Test-Link $InstallDir) -or (Test-Link $StateDir)
         [void](Remove-Tree $StateDir)
-        $gone = if (Test-Entry (Join-Path $StateDir 'agent_host_key')) { 'the host key could not be deleted' } else { 'the keys are deleted' }
+        $gone = if ($linked) { 'the keys are behind a link and are left alone' }
+                elseif (Test-Entry (Join-Path $StateDir 'agent_host_key')) { 'the host key could not be deleted' }
+                else { 'the keys are deleted' }
         Write-Host "unregistered; $gone. Ending the agent, and this session with it;"
         Write-Host "whatever is left in $InstallDir after that can be deleted."
     }
