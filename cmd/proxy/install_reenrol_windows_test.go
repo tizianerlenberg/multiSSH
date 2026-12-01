@@ -803,8 +803,10 @@ func TestWindowsReenrolInstallersTakeTurns(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.publish("turn-first")
-			h.render("function Get-FileHash([Parameter(Position = 0)]$Path, $Algorithm) {\n$r = Microsoft.PowerShell.Utility\\Get-FileHash $Path -Algorithm $Algorithm\n" +
-				hold(path("install"), path("install-go")) + "return $r }\n")
+			// The first move comes right after the check. Not Get-FileHash: that is
+			// a function in Windows PowerShell, and loading its module undoes this.
+			h.render("function Move-Item {\n" + hold(path("install"), path("install-go")) +
+				"Microsoft.PowerShell.Management\\Move-Item @args }\n")
 			waitFirst := h.start(strings.Fields(reenrolArgs)...)
 			waitFor(t, "the first installation to be held", 2*time.Minute, exists(path("install")))
 
@@ -943,7 +945,7 @@ func TestWindowsReenrolLockInLivingShell(t *testing.T) {
 		}
 		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fmt.Sprintf(
 			"try { & ([scriptblock]::Create((Get-Content -LiteralPath '%s' -Raw))) -Scope system -Yes %s } catch { \"caught: $_\" }\n"+
-				"$l = [IO.File]::Open('%s\\restart.lock', 'Open', 'ReadWrite', 'Delete'); $l.Dispose(); 'lock free'",
+				"$ErrorActionPreference = 'Stop'; $l = [IO.File]::Open('%s\\restart.lock', 'Open', 'ReadWrite', 'Delete'); $l.Dispose(); 'lock ' + 'free'",
 			h.installPath, reenrolArgs, h.state))
 		cmd.Env = h.env
 		out, err := cmd.CombinedOutput()
