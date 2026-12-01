@@ -872,7 +872,6 @@ func TestWindowsUninstallInstallDirIsJunction(t *testing.T) {
 				t.Fatal(err)
 			}
 			junction(t, h.install, target.dir)
-			h.render("function Remove-Tree([string]$path, [switch]$LockDown) { return [MultisshRemover]::Remove((Split-Path -Parent $path), [string[]](Split-Path -Leaf $path), [bool]$LockDown) }")
 			if swap {
 				data, err := os.ReadFile(h.installPath)
 				if err != nil {

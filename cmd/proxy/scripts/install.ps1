@@ -1404,6 +1404,9 @@ try {
 # restart comes last, because it may well end this script.
 $active = $running.Count -gt 0 -or (Test-AgentActive)
 Set-AgentDefinition $argline
+# Asked again: a restart still under way from an earlier run may have started an
+# agent meanwhile, with the definition before this one. A later start has this.
+$active = $active -or (Test-AgentActive) -or @(Find-AgentProcesses $Binary).Count -gt 0
 if (-not $active) { Start-DefinedAgent }
 
 Write-Host ""
