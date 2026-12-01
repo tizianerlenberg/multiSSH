@@ -394,12 +394,17 @@ The operational properties:
   it restarts, for Linux and macOS in both scopes against stand-ins for
   `systemctl` and `launchctl`, and in CI on a real systemd in both scopes. The
   stand-in for `launchctl` also goes on refusing: an unreadable plist leaves the
-  old agent running, and a later failure leaves a log and a way to try again
+  old agent running, and a later failure, including a job that is loaded but has
+  no process that stays, leaves a log and a way to try again
+- an installation is not ended by a restart somebody else asked for, two
+  installers take turns, and the lock ends with the process: against the same
+  stand-ins, and for an update during a re-enrolment on a real systemd
 - on Windows CI, with the real agent: re-enrolment restarts the service and
   replaces the scheduled task of an older system install, both with the one-shot
   task and without it; the new agent signs in with the new certificate; an old
-  agent that cannot be ended is not taken for the new one; overlapping
-  re-enrolments end with the last one's agent; system state with the ACL an older installer left is
+  agent that cannot be ended is not taken for the new one; restarts
+  and installations take turns, and a restart that comes late leaves the task of
+  a later one alone and opens nothing in a state directory that does not pass; system state with the ACL an older installer left is
   refused, uninstalled and followed by an install with a new key; the uninstall
   does not read a manifest, does not follow a junction, symlink or hard link in
   or in place of the state directory, or in place of a user's install directory, and does not report success while

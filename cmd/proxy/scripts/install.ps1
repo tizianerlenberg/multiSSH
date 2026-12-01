@@ -169,6 +169,43 @@ function Get-Manifest {
     return $null
 }
 
+# Enter-StateLock waits until nobody else is installing here or restarting the
+# agent, and keeps them waiting until Exit-StateLock or the end of this process.
+# Without it a restart still to come from an earlier run could end the session
+# this one runs in, half way through.
+#
+# The lock is a file in the state directory, which nobody else can open; a named
+# mutex could be held by any local user. The directory is checked before every
+# attempt: what was verified may be gone by now. The file may be deleted
+# meanwhile, so an uninstall is not in anybody's way.
+#
+# What was read before has to be read again after. The restart processes take
+# the same lock, and nothing waits for them while holding it.
+$script:StateLock = $null
+function Enter-StateLock {
+    for ($i = 0; ; $i++) {
+        $state = Get-Item -LiteralPath $StateDir -Force -ErrorAction SilentlyContinue
+        if (-not $state) { Die "$StateDir is gone; nothing was changed" }
+        if ($Scope -eq 'system') { Assert-SystemStateItem $state }
+        try {
+            $script:StateLock = [IO.File]::Open("$StateDir\restart.lock", 'OpenOrCreate', 'ReadWrite', 'Delete')
+            return
+        } catch {
+            $e = $_.Exception.GetBaseException()
+            # Anything but a sharing violation does not get better by waiting.
+            if ($e.HResult -ne 0x80070020) { Die "could not lock $StateDir ($($e.Message)); nothing was changed" }
+        }
+        if ($i -eq 0) { Write-Host 'waiting for another installation or restart to finish...' }
+        if ($i -ge 240) { Die 'another installation or restart of this agent is still running; nothing was changed. Try again later.' }
+        Start-Sleep -Seconds 1
+    }
+}
+
+function Exit-StateLock {
+    if ($script:StateLock) { $script:StateLock.Dispose() }
+    $script:StateLock = $null
+}
+
 # A machine-wide install is a real service; a user install is a scheduled task,
 # because creating a service needs administrator rights the user does not have.
 # The agent detects which it is on its own, so one binary serves both.
@@ -177,6 +214,8 @@ $ServiceName = 'multissh-agent'
 # install appends the user's name once the scope is known: both scopes share one
 # namespace, and a user's task must not be in the way of SYSTEM's.
 $RestartTaskName = 'multiSSH agent restart'
+# In that task's description, so that its process knows its own from a later one.
+$RestartId = [Guid]::NewGuid().ToString('N')
 # Never the first powershell.exe on somebody's PATH.
 $PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
@@ -368,16 +407,17 @@ function Test-AgentActive {
 # needs. It used to run the saved manage.ps1 with -StartOnly, and that copy is
 # whatever the last successful download of it left behind.
 #
-# It unregisters the one-shot task first, not last. A running instance goes on
-# without its task, and the name is shared: a task that is found there later
-# belongs to a newer re-enrolment and has yet to run. If that one is registered
-# a moment before this, nothing is lost, because its definition of the agent was
-# written before, and this has not started anything yet.
+# It takes the lock first, see Enter-StateLock, so two of them take turns and the
+# second ends what the first started, and neither ends an installation. Whoever
+# holds it lets go when it ends, so this waits for as long as it takes: an
+# installation that fails after a while has no restart of its own to follow.
 #
-# Two of them take turns, so that the second ends what the first started. The
-# lock is a file in the state directory, which nobody else can open; a named
-# mutex could be held by any local user. It may be deleted meanwhile, so an
-# uninstall is not in anybody's way.
+# The one-shot task is unregistered under the lock, and only if it is the one this
+# was started by: the name is shared, and a task found there may belong to a newer
+# re-enrolment and have yet to run. A running instance goes on without its task.
+#
+# The state directory is checked before anything is opened in it. After an
+# uninstall anybody can create another one there.
 #
 # Everything found while stopping is old, including a worker the old supervisor
 # started in between. With any of it left nothing is started beside it, and
@@ -392,29 +432,49 @@ function Get-RestartCommand {
         $stop  = "Stop-ScheduledTask -TaskName '$(& $q $TaskName)'"
         $start = "Start-ScheduledTask -TaskName '$(& $q $TaskName)'"
     }
+    # Whoever the installer trusted, this has to, or it would not restart.
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     return @"
 `$ErrorActionPreference = 'SilentlyContinue'
-Unregister-ScheduledTask -TaskName '$(& $q $RestartTaskName)' -Confirm:`$false
 `$binary = '$(& $q $Binary)'
 `$state = '$(& $q $StateDir)'
-function Fail(`$m) {
-    "`$(Get-Date -Format s) restart: `$m" | Add-Content -LiteralPath "`$state\restart.log" -Encoding UTF8
-    exit 1
+function Test-State {
+    `$dir = Get-Item -LiteralPath `$state -Force
+    if (-not `$dir) { return `$false }
+    if ('$Scope' -ne 'system') { return `$true }
+    if (`$dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { return `$false }
+    `$acl = Get-Acl -LiteralPath `$state
+    if (-not `$acl) { return `$false }
+    `$sid = [Security.Principal.SecurityIdentifier]
+    `$who = @(`$acl.GetOwner(`$sid).Value)
+    `$acl.GetAccessRules(`$true, `$true, `$sid) | Where-Object { `$_.AccessControlType -eq 'Allow' } |
+        ForEach-Object { `$who += `$_.IdentityReference.Value }
+    return @(`$who | Where-Object { `$_ -notin 'S-1-5-18', 'S-1-5-32-544', '$me' }).Count -eq 0
 }
+function Note(`$m) {
+    if (Test-State) { "`$(Get-Date -Format s) restart: `$m" | Add-Content -LiteralPath "`$state\restart.log" -Encoding UTF8 }
+}
+function Fail(`$m) { Note `$m; exit 1 }
 function Find-Agent {
     Get-Process -Name 'multissh-agent*' | Where-Object {
         `$_.Path -and (`$_.Path -eq `$binary -or `$_.Path.StartsWith("`$binary.", [StringComparison]::OrdinalIgnoreCase))
     }
 }
 `$lock = `$null
-for (`$i = 0; `$i -lt 240 -and -not `$lock; `$i++) {
+for (`$i = 0; -not `$lock; `$i++) {
+    if (-not (Test-State)) { exit 1 }
     try { `$lock = [IO.File]::Open("`$state\restart.lock", 'OpenOrCreate', 'ReadWrite', 'Delete') }
     catch {
-        if (-not (Test-Path -LiteralPath `$state)) { exit 1 }
+        `$e = `$_.Exception.GetBaseException()
+        if (`$e.HResult -ne 0x80070020 -and `$i -ge 240) { Fail "the lock cannot be opened; the agent was left alone: `$(`$e.Message)" }
+        if (`$i -eq 240) { Note 'still waiting for another installation or restart to finish' }
         Start-Sleep -Seconds 1
     }
 }
-if (-not `$lock) { Fail 'another restart did not finish, or the lock cannot be opened; the agent was left alone' }
+if (-not (Test-State)) { exit 1 }
+if ((Get-ScheduledTask -TaskPath '\' -TaskName '$(& $q $RestartTaskName)').Description -eq '$RestartId') {
+    Unregister-ScheduledTask -TaskPath '\' -TaskName '$(& $q $RestartTaskName)' -Confirm:`$false
+}
 `$known = @{}
 `$left = @(Find-Agent)
 `$left | ForEach-Object { `$known[`$_.Id] = `$_; [void]`$_.Handle }
@@ -452,7 +512,7 @@ function Try-ScheduleRestart {
         $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -MultipleInstances Parallel `
-            -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+            -ExecutionTimeLimit ([TimeSpan]::Zero)
 
         if ($Scope -eq 'system') {
             $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' `
@@ -466,7 +526,7 @@ function Try-ScheduleRestart {
         # whoever registered it first, and the name is no secret.
         Unregister-ScheduledTask -TaskName $RestartTaskName -Confirm:$false -ErrorAction SilentlyContinue
         Register-ScheduledTask -TaskName $RestartTaskName -Action $action -Trigger $trigger `
-            -Principal $principal -Settings $settings -ErrorAction Stop | Out-Null
+            -Principal $principal -Settings $settings -Description $RestartId -ErrorAction Stop | Out-Null
         return $true
     } catch {
         return $false
@@ -1064,10 +1124,15 @@ if ($NoTcpForwarding -and ($Update -or $Rollback -or $Uninstall -or $StartOnly))
 if ($StartOnly) {
     $m = Get-Manifest
     if (-not $m) { Die "nothing installed here (no $Manifest)" }
-    Stop-Agent
-    if (-not (Stop-AgentProcesses @())) { Die 'the running agent could not be stopped' }
-    Start-Agent $m.args
-    Unregister-ScheduledTask -TaskName $RestartTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    try {
+        Enter-StateLock
+        $m = Get-Manifest
+        if (-not $m) { Die "nothing installed here (no $Manifest)" }
+        Stop-Agent
+        if (-not (Stop-AgentProcesses @())) { Die 'the running agent could not be stopped' }
+        Start-Agent $m.args
+        Unregister-ScheduledTask -TaskName $RestartTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    } finally { Exit-StateLock }
     exit 0
 }
 
@@ -1154,6 +1219,10 @@ if ($Uninstall) {
 if ($Rollback) {
     $m = Get-Manifest
     if (-not $m) { Die "nothing installed here (no $Manifest)" }
+    try {
+    Enter-StateLock
+    $m = Get-Manifest
+    if (-not $m) { Die "nothing installed here (no $Manifest)" }
     # Use the same byte-range lock as the signed updater so it cannot promote
     # a release while the rollback is changing the executable.
     $lock = [IO.File]::Open("$Binary.update-lock", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
@@ -1188,6 +1257,7 @@ if ($Rollback) {
         $lock.Dispose()
     }
     Restart-Agent $m.args $running
+    } finally { Exit-StateLock }
     Write-Host 'rolled back to the previous binary; run -Update to go forward again'
     exit 0
 }
@@ -1314,6 +1384,15 @@ if ($Scope -eq 'system') {
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 }
 
+# Held to the very end. Everything below is in this block, which is there for
+# shells that live on after the script.
+try {
+Enter-StateLock
+# A new system directory was created above, and has no manifest yet.
+if (($existing -or $Scope -eq 'user') -and [bool](Get-Manifest) -ne [bool]$existing) {
+    Die 'another installation or uninstall finished here meanwhile; nothing was changed. Run the installer again.'
+}
+
 # Before the binary is renamed aside. Anything running here is the old agent,
 # and this script may be running in one of its sessions: nothing stops it until
 # the very end.
@@ -1435,3 +1514,4 @@ Write-Host "    & ([scriptblock]::Create((Get-Content `$m -Raw))) -Uninstall"
 Write-Host ""
 
 if ($active) { Restart-Agent $argline $running }
+} finally { Exit-StateLock }

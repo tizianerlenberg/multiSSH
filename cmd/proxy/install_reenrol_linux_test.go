@@ -62,7 +62,10 @@ type fakeManager struct {
 	settled time.Time // launchd: bootstrap fails before this
 
 	refuseJob bool
-	refuse    string // the agent's definition is refused, and how
+	// The agent's definition is refused, and how. Loaded without a process that
+	// stays: "dead" has none, "flapping" another one whenever it is looked at.
+	refuse    string
+	flaps     int
 	requests  []string
 	atRestart map[string]string // every file, when the agent was first stopped
 	output    string
@@ -120,7 +123,7 @@ func (m *fakeManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var ok bool
 	var out bytes.Buffer
 	if r.URL.Path == "/launchctl" {
-		ok = m.launchctl(args)
+		ok = m.launchctl(&out, args)
 	} else {
 		ok = m.systemctl(&out, args)
 	}
@@ -176,7 +179,7 @@ func (m *fakeManager) systemctl(w io.Writer, args []string) bool {
 	return true
 }
 
-func (m *fakeManager) launchctl(args []string) bool {
+func (m *fakeManager) launchctl(w io.Writer, args []string) bool {
 	const label = "net.multissh.agent"
 	domain := "system"
 	if m.h.scope == "user" {
@@ -191,7 +194,21 @@ func (m *fakeManager) launchctl(args []string) bool {
 	}
 	switch args[0] {
 	case "print":
-		return args[1] == domain+"/"+label && m.loaded != nil
+		if args[1] != domain+"/"+label || m.loaded == nil {
+			return false
+		}
+		pid := 0
+		if m.running() {
+			pid = m.cmd.Process.Pid
+		} else if strings.HasSuffix(m.refuse, "flapping") {
+			m.flaps++
+			pid = 100000 + m.flaps
+		}
+		if pid != 0 {
+			fmt.Fprintf(w, "%s = {\n\tstate = running\n\tpid = %d\n}\n", args[1], pid)
+		} else {
+			fmt.Fprintf(w, "%s = {\n\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n}\n", args[1])
+		}
 	case "bootstrap":
 		if args[1] != domain || time.Now().Before(m.settled) {
 			return false
@@ -210,12 +227,14 @@ func (m *fakeManager) launchctl(args []string) bool {
 			go cmd.Wait()
 			return true
 		}
-		if m.loaded != nil || m.refuse == "bootstrap" || m.refuse == "silently" {
+		if m.loaded != nil || m.refuse == "bootstrap" || m.refuse == "silently" || m.refuse == "load dead" {
 			return false
 		}
 		// ProgramArguments, without the label and the two log paths.
 		m.loaded, m.enabled = strings[1:len(strings)-2], true
-		m.start()
+		if m.refuse != "dead" && m.refuse != "flapping" {
+			m.start()
+		}
 	case "bootout":
 		if args[1] != domain+"/"+label || m.loaded == nil || m.refuse == "bootout" {
 			return false
@@ -223,8 +242,20 @@ func (m *fakeManager) launchctl(args []string) bool {
 		m.stop()
 		m.loaded = nil
 		m.settled = time.Now().Add(1500 * time.Millisecond)
+	case "kickstart":
+		// The definition as it was loaded.
+		if args[len(args)-1] != domain+"/"+label || m.loaded == nil {
+			return false
+		}
+		m.stop()
+		m.start()
 	case "load":
 		// As the real one: says yes and does not mean it.
+		if m.refuse == "load dead" {
+			list := plist(args[1])
+			m.loaded = list[1 : len(list)-2]
+			return true
+		}
 		return m.refuse == "silently"
 	default:
 		return false
@@ -243,6 +274,7 @@ type reenrolHarness struct {
 	proxies                           string
 	enrolled                          int
 	noManageCopy                      bool
+	enrol                             func() bool // may wait, and refuse
 }
 
 // env is the environment of an installer, and of nothing that depends on it.
@@ -270,7 +302,7 @@ func (h *reenrolHarness) files() map[string]string {
 }
 
 func newReenrolHarness(t *testing.T, goos, scope string, real bool) *reenrolHarness {
-	for _, tool := range []string{"sh", "curl", "ssh-keygen"} {
+	for _, tool := range []string{"sh", "curl", "ssh-keygen", "flock", "perl"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip("no " + tool)
 		}
@@ -316,6 +348,10 @@ func newReenrolHarness(t *testing.T, goos, scope string, real bool) *reenrolHarn
 		http.ServeFile(w, r, filepath.Join(h.dist, filepath.Base(r.URL.Path)))
 	})
 	mux.HandleFunc("/enroll", func(w http.ResponseWriter, r *http.Request) {
+		if h.enrol != nil && !h.enrol() {
+			http.Error(w, "fixture", http.StatusForbidden)
+			return
+		}
 		h.enrolled++
 		json.NewEncoder(w).Encode(map[string]string{
 			"certificate": fmt.Sprintf("certificate %d\n", h.enrolled), "ca": "ca\n",
@@ -412,6 +448,10 @@ func (h *reenrolHarness) publish(build string) {
 	if !h.real {
 		script = strings.ReplaceAll(script, "/etc/systemd/system", filepath.Join(h.dir, "etc"))
 		script = strings.ReplaceAll(script, "/Library/LaunchDaemons", filepath.Join(h.dir, "Library"))
+	}
+	if h.os == "darwin" {
+		// macOS has no such command.
+		script = strings.ReplaceAll(script, "command -v flock", "command -v no-flock")
 	}
 	if err := os.WriteFile(h.script, []byte(script), 0o755); err != nil {
 		h.t.Fatal(err)
@@ -669,7 +709,7 @@ func TestReenrolLaunchdKeepsRefusing(t *testing.T) {
 	umask := syscall.Umask(0o022)
 	t.Cleanup(func() { syscall.Umask(umask) })
 	for _, scope := range []string{"user", "system"} {
-		for _, refuse := range []string{"bootstrap", "silently", "bootout"} {
+		for _, refuse := range []string{"bootstrap", "silently", "bootout", "dead", "flapping", "load dead"} {
 			for _, job := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%s-%s-job=%v", scope, refuse, job), func(t *testing.T) {
 					t.Parallel()
@@ -691,8 +731,16 @@ func TestReenrolLaunchdKeepsRefusing(t *testing.T) {
 						log, _ = os.ReadFile(filepath.Join(h.state, "restart.log"))
 					}
 					want := "could not be loaded"
-					if refuse == "bootout" {
+					switch refuse {
+					case "bootout":
 						want = "still running"
+					case "dead", "load dead":
+						want = "does not keep it running; \tlast exit code = 78"
+					case "flapping":
+						want = "does not keep it running"
+					}
+					if _, err := os.Stat(filepath.Join(h.state, "restart.plist")); err != nil {
+						t.Errorf("what is needed to try again: %v", err)
 					}
 					if !strings.Contains(string(log), want) {
 						t.Errorf("restart.log: %s", log)
@@ -755,6 +803,239 @@ func TestReenrolChecksThePlistFirst(t *testing.T) {
 	h.waitForNewAgent(old, "new build")
 }
 
+// start runs the installer outside of the agent and returns at once. What it
+// prints is in the file.
+func (h *reenrolHarness) start(args ...string) (*exec.Cmd, string) {
+	h.t.Helper()
+	script, err := os.ReadFile(h.script)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	out, err := os.CreateTemp(h.dir, "out")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer out.Close()
+	cmd := exec.Command("sh", append([]string{"-s", "--", "-y"}, args...)...)
+	cmd.Stdin, cmd.Env, cmd.Stdout, cmd.Stderr = bytes.NewReader(script), h.env(), out, out
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		h.t.Fatal(err)
+	}
+	return cmd, out.Name()
+}
+
+func (h *reenrolHarness) waitFor(what string, ok func() bool) {
+	h.t.Helper()
+	for deadline := time.Now().Add(45 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			out, _ := os.ReadFile(h.log)
+			h.t.Fatalf("timed out: %s\n%s", what, out)
+		}
+	}
+}
+
+// holdEnrolment has the next enrolment wait for the function it returns, which
+// says whether it succeeds. The channel closes once it is waiting.
+func (h *reenrolHarness) holdEnrolment() (waiting chan struct{}, let func(ok bool)) {
+	waiting = make(chan struct{})
+	verdict := make(chan bool, 1)
+	var once sync.Once
+	h.enrol = func() bool {
+		held := false
+		once.Do(func() { held = true })
+		if !held {
+			return true
+		}
+		close(waiting)
+		return <-verdict
+	}
+	var released sync.Once
+	let = func(ok bool) { released.Do(func() { verdict <- ok }) }
+	h.t.Cleanup(func() { let(false) })
+	return waiting, let
+}
+
+// An installation through the agent is under way when somebody else wants the
+// agent restarted. They get their turn once it is complete.
+func TestInstallationIsNotEndedByAnotherRestart(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		for _, scope := range []string{"user", "system"} {
+			for _, mode := range []string{"--update", "--rollback", "--reenroll"} {
+				if scope == "system" && mode != "--update" {
+					continue
+				}
+				t.Run(goos+"-"+scope+mode, func(t *testing.T) {
+					h := newReenrolHarness(t, goos, scope, false)
+					old := h.freshInstall()
+					// Something to go back to, which is the same build.
+					if mode == "--rollback" {
+						if err := os.Link(filepath.Join(h.bin, "multissh-agent"), filepath.Join(h.bin, "multissh-agent.prev")); err != nil {
+							t.Fatal(err)
+						}
+					}
+					waiting, let := h.holdEnrolment()
+					h.installThroughAgent("--reenroll")
+					select {
+					case <-waiting:
+					case <-time.After(45 * time.Second):
+						t.Fatal("the installation did not get to enrol")
+					}
+					other, out := h.start(mode)
+					time.Sleep(3 * time.Second)
+					text, _ := os.ReadFile(out)
+					if pid := h.pid(); pid != old || !strings.Contains(string(text), "waiting for another installation") {
+						t.Errorf("the agent the installation runs in is pid %d, was %d\n%s", pid, old, text)
+					}
+					let(true)
+					if err := other.Wait(); err != nil {
+						text, _ := os.ReadFile(out)
+						t.Errorf("%v\n%s", err, text)
+					}
+					// launchd's kickstart may come before the job of the installation,
+					// and starts what was loaded. That job is still to have its turn.
+					h.waitFor("the new definition", func() bool {
+						raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", h.pid()))
+						return strings.Contains(string(raw), h.proxies)
+					})
+					build := "new build"
+					if mode == "--rollback" {
+						build = "old build"
+					}
+					h.waitForNewAgent(old, build)
+					h.checkOutput()
+				})
+			}
+		}
+	}
+}
+
+// The job that restarts the agent is still to come when the next installation
+// through that agent begins. It waits, however long that takes, and has not been
+// in vain if the installation then fails.
+func TestInstallationIsNotEndedByAPendingLaunchdRestart(t *testing.T) {
+	for _, ok := range []bool{true, false} {
+		t.Run(fmt.Sprintf("succeeds=%v", ok), func(t *testing.T) {
+			h := newReenrolHarness(t, "darwin", "user", false)
+			gate := filepath.Join(h.dir, "gate")
+			h.stubTool("sleep", "PATH=/bin:/usr/bin; while [ ! -e '"+gate+"' ]; do sleep 0.05; done; exec sleep 0.01\n")
+			old := h.freshInstall()
+			h.install("--reenroll")
+			waiting, let := h.holdEnrolment()
+			h.installThroughAgent("--reenroll")
+			select {
+			case <-waiting:
+			case <-time.After(45 * time.Second):
+				t.Fatal("the installation did not get to enrol")
+			}
+			if err := os.WriteFile(gate, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			h.waitFor("the restart to give up or say that it waits", func() bool {
+				log, _ := os.ReadFile(filepath.Join(h.state, "restart.log"))
+				return strings.Contains(string(log), "still waiting") || h.pid() != old
+			})
+			if pid := h.pid(); pid != old {
+				t.Fatalf("the agent the installation runs in is pid %d, was %d", pid, old)
+			}
+			let(ok)
+			h.waitForNewAgent(old, "new build")
+			if want := map[bool]int{true: 3, false: 2}[ok]; h.enrolled != want {
+				t.Errorf("%d enrolments, want %d", h.enrolled, want)
+			}
+		})
+	}
+}
+
+// After an uninstall there is nothing to restart, and nothing is created.
+func TestPendingLaunchdRestartAfterUninstall(t *testing.T) {
+	h := newReenrolHarness(t, "darwin", "user", false)
+	gate := filepath.Join(h.dir, "gate")
+	h.stubTool("sleep", "PATH=/bin:/usr/bin; while [ ! -e '"+gate+"' ]; do sleep 0.05; done; exec sleep 0.01\n")
+	h.freshInstall()
+	h.install("--reenroll")
+	h.install("--uninstall")
+	h.manager.Lock()
+	before := len(h.manager.requests)
+	h.manager.Unlock()
+	if err := os.WriteFile(gate, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.waitFor("the restart to end", func() bool {
+		h.manager.Lock()
+		defer h.manager.Unlock()
+		return len(h.manager.requests) > before
+	})
+	time.Sleep(time.Second)
+	h.manager.Lock()
+	requests := slices.Clone(h.manager.requests[before:])
+	h.manager.Unlock()
+	if len(requests) != 1 || !strings.HasSuffix(requests[0], ".restart") {
+		t.Errorf("after the uninstall: %q", requests)
+	}
+	if _, err := os.Lstat(h.state); err == nil {
+		t.Error("the state directory is back")
+	}
+}
+
+// Two installers at once, one of them between the check of what it downloaded
+// and its use.
+func TestTwoInstallersTakeTurns(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			h := newReenrolHarness(t, goos, "user", false)
+			old := h.freshInstall()
+			held, gate := filepath.Join(h.dir, "held"), filepath.Join(h.dir, "gate")
+			h.stubTool("chmod", "PATH=/bin:/usr/bin\nif [ \"$1\" = 0755 ] && mkdir '"+held+"' 2>/dev/null; then\n"+
+				"while [ ! -e '"+gate+"' ]; do sleep 0.05; done\nfi\nexec chmod \"$@\"\n")
+			first, firstOut := h.start("--reenroll")
+			h.waitFor("the first installer", func() bool { _, err := os.Stat(held); return err == nil })
+			h.publish("newest build")
+			second, secondOut := h.start("--reenroll")
+			time.Sleep(3 * time.Second)
+			if image, _ := os.ReadFile(filepath.Join(h.bin, "multissh-agent.new")); !bytes.HasSuffix(image, []byte("new build")) {
+				t.Error("the checked download was replaced")
+			}
+			if err := os.WriteFile(gate, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for cmd, out := range map[*exec.Cmd]string{first: firstOut, second: secondOut} {
+				if err := cmd.Wait(); err != nil {
+					text, _ := os.ReadFile(out)
+					t.Errorf("%v\n%s", err, text)
+				}
+			}
+			h.waitFor("the newest build", func() bool {
+				image, _ := os.ReadFile(fmt.Sprintf("/proc/%d/exe", h.pid()))
+				return bytes.HasSuffix(image, []byte("newest build"))
+			})
+			h.waitForNewAgent(old, "newest build")
+		})
+	}
+}
+
+// The lock does not survive whoever holds it, whatever they had started.
+func TestInstallerLockEndsWithTheProcess(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			h := newReenrolHarness(t, goos, "user", false)
+			old := h.freshInstall()
+			waiting, _ := h.holdEnrolment()
+			first, _ := h.start("--reenroll")
+			select {
+			case <-waiting:
+			case <-time.After(45 * time.Second):
+				t.Fatal("the installation did not get to enrol")
+			}
+			// Its curl goes on waiting.
+			first.Process.Kill()
+			first.Wait()
+			h.install("--reenroll")
+			h.waitForNewAgent(old, "new build")
+		})
+	}
+}
+
 // The same on the machine's own systemd, for a disposable machine such as a CI
 // runner: MULTISSH_TEST_SYSTEMD is the scope, and system needs root. The agent
 // runs the installer, so it is in the cgroup the restart kills.
@@ -766,6 +1047,29 @@ func TestReenrolOnRealSystemd(t *testing.T) {
 	h := newReenrolHarness(t, "linux", scope, true)
 	old := h.freshInstall()
 	h.installThroughAgent("--reenroll")
+	h.waitForNewAgent(old, "new build")
+	h.checkOutput()
+
+	// Somebody else's restart waits for an installation in the agent's cgroup.
+	old = h.pid()
+	waiting, let := h.holdEnrolment()
+	h.installThroughAgent("--reenroll")
+	select {
+	case <-waiting:
+	case <-time.After(45 * time.Second):
+		t.Fatal("the installation did not get to enrol")
+	}
+	other, out := h.start("--update")
+	time.Sleep(3 * time.Second)
+	if pid := h.pid(); pid != old {
+		text, _ := os.ReadFile(out)
+		t.Errorf("the agent the installation runs in is pid %d, was %d\n%s", pid, old, text)
+	}
+	let(true)
+	if err := other.Wait(); err != nil {
+		text, _ := os.ReadFile(out)
+		t.Errorf("%v\n%s", err, text)
+	}
 	h.waitForNewAgent(old, "new build")
 	h.checkOutput()
 }

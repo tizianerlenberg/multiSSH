@@ -59,6 +59,8 @@ registered, a running service is ended and its manager starts it again. Task
 Scheduler would not, so a user agent, or one being migrated, is restarted by a
 detached process instead, and left alone with an error if that fails too.
 
+The restart waits for an installation, rollback or `-StartOnly` that is running,
+so that it does not end the session one of them runs in, and they wait for it.
 If that restart does not end the old agent it starts nothing beside it. This, and
 an agent that does not start again, leave a line in `restart.log` in the state
 directory.

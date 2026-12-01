@@ -247,6 +247,36 @@ fi
 # SCOPE is now final -- the manifest, if any, has had its say.
 set_launchd_paths
 
+# Whoever installs, updates, rolls back or restarts holds this lock, so that a
+# restart somebody else asked for does not end the session an installation runs
+# in half way through. It is flock(2) on descriptor 9, which the kernel releases
+# with the process however it ends. macOS has no flock command, but perl, which
+# locks the same open file. With neither there is no lock, as there used to be.
+# Children that can take long are started without the descriptor, or they would
+# hold the lock for as long as they outlive this script.
+#
+# Text, because the launchd job below needs it as well.
+_lock_try='lock_try() {
+    if command -v flock >/dev/null 2>&1; then flock -n 9
+    elif command -v perl >/dev/null 2>&1; then perl -e "open(F, q(>>&=9)) or exit 1; exit(flock(F, 6) ? 0 : 1)"
+    fi
+}'
+eval "$_lock_try"
+# Opened anew for every attempt: an uninstall takes the file away.
+state_lock() {
+    if [ "$SCOPE" = system ]; then assert_system_state_owner "$STATE"; fi
+    _n=0
+    while :; do
+        (umask 077 && : >> "$STATE/restart.lock") || die "could not lock $STATE; nothing was changed"
+        exec 9>> "$STATE/restart.lock"
+        if lock_try; then return 0; fi
+        [ "$_n" -gt 0 ] || echo "waiting for another installation or restart to finish..."
+        _n=$((_n + 1))
+        [ "$_n" -lt 240 ] || die "another installation or restart of this agent is still running; nothing was changed. Try again later."
+        sleep 1
+    done
+}
+
 svc_name() { echo multissh-agent; }
 svc_stop() {
     case "$OS-$SCOPE" in
@@ -355,39 +385,69 @@ svc_replace() {
     _dom=$(launchd_loaded_in) || _dom=$LAUNCH_DOMAIN
     _job=net.multissh.agent.restart
     _jobfile="$STATE/restart.plist"
-    # Expanded by the shell that runs it, not by this one. The bootout is not
-    # complete when it returns, and bootstrap fails until it is: hence retries.
-    # load succeeds whether or not it loaded anything, so launchd is asked. What
-    # still fails leaves a line in the log, the plist, and this job's, which is
-    # the way to try again: nobody is watching.
+    # Which re-enrolment the plist is from: a later one may have replaced it.
+    _id="$$-$(date +%s)"
+    # Expanded by the shell that runs it, not by this one. It waits for the lock
+    # for as long as it takes, as an installation that holds it may yet fail and
+    # have no restart of its own. The bootout is not complete when it returns,
+    # and bootstrap fails until it is: hence retries. load succeeds whether or not
+    # it loaded anything, and a loaded job need not have a process, or one that
+    # lasts: KeepAlive starts another every ten seconds. So launchd is asked for
+    # one process that stays. What fails leaves a line in the log, the plist, and
+    # this job's, which is the way to try again: nobody is watching.
     # shellcheck disable=SC2016
     _cmd='umask 077
+'"$_lock_try"'
 agent=net.multissh.agent
-log="${3%/*}/restart.log"
-loaded() { launchctl print "$1/$agent" || launchctl print "user/$(id -u)/$agent"; }
-finish() { launchctl bootout "$1/$agent.restart"; exit "$2"; }
+state=${3%/*}
+log="$state/restart.log"
+dom=$1 job=$3 direct=${5:-}
+loaded() { launchctl print "$dom/$agent" 2>/dev/null || launchctl print "user/$(id -u)/$agent" 2>/dev/null; }
+lasts() {
+    last= same=0 tries=0
+    while [ "$tries" -lt 30 ]; do
+        pid=$(loaded | sed -n "s/^[[:space:]]*pid = \([0-9][0-9]*\).*/\1/p" | head -n 1)
+        if [ -n "$pid" ] && [ "$pid" = "$last" ]; then same=$((same + 1)); else same=0; fi
+        [ "$same" -lt 5 ] || return 0
+        last=$pid tries=$((tries + 1))
+        sleep 1
+    done
+    err=$(loaded | grep "last exit" | head -n 1)
+    return 1
+}
+finish() { [ "$direct" ] || launchctl bootout "$dom/$agent.restart"; exit "$1"; }
 fail() {
-    echo "$(date) restart: $4; $err" >> "$log"
-    echo "  to try again: launchctl bootstrap $1 \"$3\"" >> "$log"
-    finish "$1" 1
+    echo "$(date) restart: $1; $err" >> "$log"
+    echo "  to try again: launchctl bootstrap $dom \"$job\"" >> "$log"
+    finish 1
 }
 sleep 2
-launchctl bootout "$1/$agent" || launchctl unload "$2"
+n=0
+while :; do
+    [ -d "$state" ] || finish 1
+    exec 9>> "$state/restart.lock"
+    lock_try && break
+    n=$((n + 1))
+    [ "$n" -ne 240 ] || echo "$(date) restart: still waiting for another installation or restart to finish" >> "$log"
+    sleep 1
+done
+launchctl bootout "$dom/$agent" || launchctl unload "$2"
 n=0
 gone=
-until err=$(launchctl bootstrap "$1" "$2" 2>&1); do
-    loaded "$1" || gone=1
+until err=$(launchctl bootstrap "$dom" "$2" 2>&1); do
+    loaded || gone=1
     n=$((n + 1))
     if [ "$n" -ge 60 ]; then
-        [ "$gone" ] || fail "$1" "$2" "$3" "the old agent could not be stopped and is still running"
+        [ "$gone" ] || fail "the old agent could not be stopped and is still running"
         launchctl load "$2"
-        loaded "$1" && break
-        fail "$1" "$2" "$3" "the old agent was stopped and the new one could not be loaded"
+        loaded && break
+        fail "the old agent was stopped and the new one could not be loaded"
     fi
     sleep 1
 done
-rm -f "$3"
-finish "$1" 0'
+lasts || fail "the new agent was loaded, but launchd does not keep it running"
+if grep -q "<string>$4</string>" "$job"; then rm -f "$job"; fi
+finish 0'
     launchctl bootout "$_dom/$_job" >/dev/null 2>&1 || true
     if {
         cat <<EOF
@@ -403,6 +463,7 @@ finish "$1" 0'
     <string>$(printf '%s' "$_dom" | xml_escape)</string>
     <string>$(printf '%s' "$PLIST" | xml_escape)</string>
     <string>$(printf '%s' "$_jobfile" | xml_escape)</string>
+    <string>$_id</string>
   </array>
   <key>RunAtLoad</key><true/>
 </dict></plist>
@@ -411,7 +472,7 @@ EOF
         launchctl bootstrap "$_dom" "$_jobfile" 2>/dev/null; then
         return
     fi
-    nohup /bin/sh -c "$_cmd" restart "$_dom" "$PLIST" "$_jobfile" >/dev/null 2>&1 </dev/null &
+    nohup /bin/sh -c "$_cmd" restart "$_dom" "$PLIST" "$_jobfile" "$_id" direct >/dev/null 2>&1 </dev/null 9>&- &
 }
 
 # & and < are legal in a path and would produce a plist launchd refuses to
@@ -492,8 +553,8 @@ fi
 # ---------------------------------------------------------------- download
 
 fetch() { # fetch URL DEST
-    if have curl; then curl -fsSL "$1" -o "$2"
-    elif have wget; then wget -qO "$2" "$1"
+    if have curl; then curl -fsSL "$1" -o "$2" 9>&-
+    elif have wget; then wget -qO "$2" "$1" 9>&-
     else die "need curl or wget"; fi
 }
 
@@ -581,6 +642,7 @@ download_binary() {
 
 if [ "$MODE" = rollback ]; then
     [ -f "$MANIFEST" ] || die "nothing installed here (no $MANIFEST)"
+    state_lock
     [ -f "$BIN.prev" ] || die "no previous binary saved at $BIN.prev"
     cp -p "$BIN.prev" "$BIN.rollback.tmp"
     mv "$BIN.rollback.tmp" "$BIN"
@@ -605,6 +667,7 @@ if [ "$MODE" = update ]; then
         die "this machine was enrolled before agents signed in with their host key; an update cannot carry it over. Re-run the installer with --reenroll: it keeps agent_host_key, so the name and users' known_hosts entries stay valid."
     fi
 
+    state_lock
     if [ -n "${MULTISSH_UPDATE_FROM:-}" ]; then
         # Explicit workstation push over an authenticated tunnel, also used
         # to migrate existing installs and their saved management scripts.
@@ -679,6 +742,10 @@ else
     mkdir -p "$STATE"
     chmod 0700 "$STATE"
 fi
+state_lock
+if [ -z "$REENROLL" ] && [ -f "$MANIFEST" ]; then
+    die "there is an installation in $STATE already, perhaps finished just now; nothing was changed. Run the installer again."
+fi
 download_binary
 
 # The private key is generated here and never leaves the machine; only the
@@ -701,7 +768,7 @@ REQ=$(printf '{"password":"%s","name":"%s","host_key":"%s","version":"%s","platf
 echo "enrolling..."
 # --retry covers the proxy shedding load (503 while its password checks are
 # all busy); the request body is read once, so it can be sent again.
-RESP=$(printf '%s' "$REQ" | curl -fsSL --retry 4 --retry-delay 5 -X POST -H 'Content-Type: application/json' --data-binary @- "$BASE_URL/enroll") \
+RESP=$(exec 9>&-; printf '%s' "$REQ" | curl -fsSL --retry 4 --retry-delay 5 -X POST -H 'Content-Type: application/json' --data-binary @- "$BASE_URL/enroll") \
     || die "enrolment refused (wrong or expired password?)"
 
 field() { printf '%s' "$RESP" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p" | head -1; }
@@ -815,7 +882,7 @@ chmod 0600 "$MANIFEST"
 # Keep a copy so update and uninstall work with the proxy gone. Not having one
 # must not keep the agent from being started or restarted below, which does not
 # depend on it.
-(save_manage_copy) || echo "note: could not save $STATE/manage.sh; run the installer again to get it" >&2
+(exec 9>&-; save_manage_copy) || echo "note: could not save $STATE/manage.sh; run the installer again to get it" >&2
 
 print_summary() {
     cat <<EOF

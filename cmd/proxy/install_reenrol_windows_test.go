@@ -630,56 +630,331 @@ func TestWindowsReenrolStartFails(t *testing.T) {
 	}
 }
 
-// Two re-enrolments whose restarts overlap. The first is held after its first
-// look at the agent it started, until the second is registered but not started,
-// or is running. Or it is held before it starts anything, until the second
-// installer, which found no agent, is about to write its definition.
-func TestWindowsReenrolOverlapping(t *testing.T) {
-	for _, when := range []string{"second registered", "second running", "first starting"} {
-		t.Run(when, func(t *testing.T) {
-			h := newWinHarness(t, "system")
-			h.freshInstall()
-			held, gate := filepath.Join(h.dir, "held"), filepath.Join(h.dir, "gate")
-			h.publish("overlap-first")
-			hold := fmt.Sprintf(`Set-Content -LiteralPath '%s' -Value x
-for ($n = 0; $n -lt 900 -and -not (Test-Path -LiteralPath '%s'); $n++) { [Threading.Thread]::Sleep(100) }
+const reenrolArgs = "-Reenroll -Name fixture -Password fixture"
+
+// hold is PowerShell that says it is there and waits for the gate.
+func hold(held, gate string) string {
+	return fmt.Sprintf(`[IO.File]::WriteAllText('%s', 'x')
+for ($n = 0; $n -lt 1800 -and -not [IO.File]::Exists('%s'); $n++) { [Threading.Thread]::Sleep(100) }
 `, held, gate)
-			if when == "first starting" {
-				h.render(helperPrefix("function Start-Service($Name) {\n" + hold + "Microsoft.PowerShell.Management\\Start-Service -Name $Name }"))
-			} else {
-				h.render(helperPrefix("function Start-Sleep($Seconds, $Milliseconds) {\nif ($Seconds) {\n" + hold +
-					"[Threading.Thread]::Sleep(1000 * $Seconds) } else { [Threading.Thread]::Sleep($Milliseconds) }\n}"))
-			}
-			h.mustRun("the agent will restart in a few seconds", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
-			waitFor(t, "the first restart to be held", 2*time.Minute, func() bool { _, err := os.Stat(held); return err == nil })
+}
 
-			h.publish("overlap-second")
-			open := fmt.Sprintf("Set-Content -LiteralPath '%s' -Value x", gate)
-			switch when {
-			case "first starting":
-				h.render("$realSet = ${function:Set-AgentDefinition}\nfunction Set-AgentDefinition($a) {\n" + open +
-					"\nfor ($n = 0; $n -lt 600 -and (Get-Service multissh-agent).Status -ne 'Running'; $n++) { Start-Sleep -Milliseconds 100 }\n" +
-					"& $realSet $a }\n")
-			case "second registered":
-				h.render("$realTry = ${function:Try-ScheduleRestart}\nfunction Try-ScheduleRestart { $r = & $realTry; " + open + "; $r }")
-			case "second running":
-				h.render(helperPrefix(open))
-			}
-			h.mustRun("the agent will restart in a few seconds", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
-			waitFor(t, "the second restart", 2*time.Minute, func() bool { _, err := os.Stat(gate); return err == nil })
+func exists(path string) func() bool {
+	return func() bool { _, err := os.Stat(path); return err == nil }
+}
 
-			// Until both are through: the later one may still be waiting.
-			waitFor(t, "both restarts to finish", 4*time.Minute, func() bool {
-				return powershell(t, "@(Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe' AND ProcessId <> $PID AND CommandLine LIKE '%-EncodedCommand%'\").Count") == "0" &&
-					!h.hasTask(h.restartTask)
+// start runs the installer as it is now and returns at once; the function
+// returned waits for it.
+func (h *winHarness) start(args ...string) (wait func() (string, error)) {
+	h.t.Helper()
+	data, err := os.ReadFile(h.installPath)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	copied, err := os.CreateTemp(h.dir, "install*.ps1")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	copied.Write(data)
+	copied.Close()
+	cmd := exec.Command("powershell.exe", append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-File", copied.Name(), "-Scope", h.scope, "-Yes"}, args...)...)
+	var out bytes.Buffer
+	cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = h.env, &out, &out, 10*time.Second
+	if err := cmd.Start(); err != nil {
+		h.t.Fatal(err)
+	}
+	return func() (string, error) {
+		err := cmd.Wait()
+		return strings.Join(strings.Fields(out.String()), " "), err
+	}
+}
+
+func (h *winHarness) sameAgent(when string, old []winProcess) {
+	h.t.Helper()
+	now := h.processes()
+	if len(now) != len(old) {
+		h.t.Fatalf("%s the agent is %+v, was %+v", when, now, old)
+	}
+	for i := range now {
+		if now[i].ProcessId != old[i].ProcessId {
+			h.t.Fatalf("%s the agent is %+v, was %+v", when, now, old)
+		}
+	}
+}
+
+// waitForHelpers waits until no restart is under way or still to come.
+func (h *winHarness) waitForHelpers() {
+	h.t.Helper()
+	waitFor(h.t, "the restarts to finish", 4*time.Minute, func() bool {
+		return powershell(h.t, "@(Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe' AND ProcessId <> $PID AND CommandLine LIKE '%-EncodedCommand%'\").Count") == "0" &&
+			!h.hasTask(h.restartTask)
+	})
+}
+
+// The restart of an earlier re-enrolment is still to come while a later one is
+// between its first and its last write. It leaves the agent alone, and with it
+// the session the later one may run in, for as long as that takes; and if that
+// one then fails, which has no restart of its own, it has not given up.
+func TestWindowsReenrolPendingRestartWaits(t *testing.T) {
+	for _, c := range []struct {
+		scope, how string
+		fails      bool
+	}{{"system", "scheduled", false}, {"system", "scheduled", true}, {"system", "detached", false}, {"user", "scheduled", false}} {
+		t.Run(fmt.Sprintf("%s-%s-fails=%v", c.scope, c.how, c.fails), func(t *testing.T) {
+			h := newWinHarness(t, c.scope)
+			h.freshInstall()
+			old := h.processes()
+			path := func(name string) string { return filepath.Join(h.dir, name) }
+
+			h.publish("pending-first")
+			first := h.proxies
+			override := helperPrefix(hold(path("helper"), path("helper-go")) +
+				"function Start-Sleep($Seconds, $Milliseconds) { if ($Seconds) { $Milliseconds = 200 }; [Threading.Thread]::Sleep($Milliseconds) }")
+			if c.how == "detached" {
+				override += "function Try-ScheduleRestart { return $false }\nfunction Test-Supervised { return $false }\n"
+			}
+			h.render(override)
+			h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+			waitFor(t, "the first restart to be held", 2*time.Minute, exists(path("helper")))
+
+			h.publish("pending-second")
+			end := "& $realDownload"
+			if c.fails {
+				end = "throw 'fixture failure'"
+			}
+			h.render("$realDownload = ${function:Download-Binary}\nfunction Download-Binary {\n" +
+				hold(path("install"), path("install-go")) + end + "\n}\n")
+			wait := h.start(strings.Fields(reenrolArgs)...)
+			waitFor(t, "the second installation to be held", 2*time.Minute, exists(path("install")))
+			if err := os.WriteFile(path("helper-go"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Past the bound after which it says so.
+			waitFor(t, "the restart to say that it waits", 2*time.Minute, func() bool {
+				h.sameAgent("while the second installation runs", old)
+				return strings.Contains(h.restartLog(), "still waiting")
 			})
-			h.waitForAgent(nil)
+			h.sameAgent("while the second installation runs", old)
+			if err := os.WriteFile(path("install-go"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := wait()
+			if (err != nil) != c.fails {
+				t.Fatalf("second installation: %v\n%s", err, out)
+			}
+			if c.fails {
+				h.build, h.proxies = "pending-first", first
+			}
+			h.waitForHelpers()
+			h.waitForAgent(old)
 			h.checkCertificate(true)
-			if log := h.restartLog(); log != "" {
-				t.Errorf("a restart reported a failure: %s", log)
+			if log := h.restartLog(); strings.Count(log, "restart:") != 1 {
+				t.Errorf("restart.log: %s", log)
 			}
 		})
 	}
+}
+
+// A restart under way is waited for before anything is written.
+func TestWindowsReenrolWaitsForRestart(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	path := func(name string) string { return filepath.Join(h.dir, name) }
+	h.publish("under-way")
+	h.render(helperPrefix("function Start-Service($Name) {\n" + hold(path("helper"), path("helper-go")) +
+		"Microsoft.PowerShell.Management\\Start-Service -Name $Name }"))
+	h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+	waitFor(t, "the first restart to be held", 2*time.Minute, exists(path("helper")))
+
+	h.publish("after")
+	h.render("$realDownload = ${function:Download-Binary}\nfunction Download-Binary {\n" +
+		"[IO.File]::WriteAllText('" + path("install") + "', 'x')\n& $realDownload }\n")
+	wait := h.start(strings.Fields(reenrolArgs)...)
+	time.Sleep(10 * time.Second)
+	if exists(path("install"))() {
+		t.Error("the installation did not wait for the restart")
+	}
+	if err := os.WriteFile(path("helper-go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := wait(); err != nil || !strings.Contains(out, "waiting for another installation or restart") {
+		t.Errorf("%v\n%s", err, out)
+	}
+	h.waitForHelpers()
+	h.waitForAgent(nil)
+	h.checkCertificate(true)
+	if log := h.restartLog(); log != "" {
+		t.Errorf("a restart reported a failure: %s", log)
+	}
+}
+
+// Two installers at once, the first between the check of what it downloaded and
+// its use. So do -Rollback and -StartOnly take turns with it.
+func TestWindowsReenrolInstallersTakeTurns(t *testing.T) {
+	for _, mode := range []string{"-Reenroll", "-Rollback", "-StartOnly"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newWinHarness(t, "system")
+			h.freshInstall()
+			old := h.processes()
+			path := func(name string) string { return filepath.Join(h.dir, name) }
+			// Something for -Rollback to go back to.
+			if err := os.WriteFile(h.bin+".prev", append(bytes.Clone(h.base), "older"...), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			h.publish("turn-first")
+			h.render("function Get-FileHash([Parameter(Position = 0)]$Path, $Algorithm) {\n$r = Microsoft.PowerShell.Utility\\Get-FileHash $Path -Algorithm $Algorithm\n" +
+				hold(path("install"), path("install-go")) + "return $r }\n")
+			waitFirst := h.start(strings.Fields(reenrolArgs)...)
+			waitFor(t, "the first installation to be held", 2*time.Minute, exists(path("install")))
+
+			args := []string{mode}
+			if mode == "-Reenroll" {
+				h.publish("turn-second")
+				args = strings.Fields(reenrolArgs)
+			} else {
+				h.render("")
+			}
+			waitSecond := h.start(args...)
+			time.Sleep(15 * time.Second)
+			h.sameAgent("while the first installation runs", old)
+			if image, err := os.ReadFile(h.bin + ".new"); err != nil || !bytes.HasSuffix(image, []byte("turn-first")) {
+				t.Errorf("the checked download was replaced (%v)", err)
+			}
+			if err := os.WriteFile(path("install-go"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := waitFirst(); err != nil {
+				t.Errorf("first: %v\n%s", err, out)
+			}
+			if out, err := waitSecond(); err != nil || !strings.Contains(out, "waiting for another installation or restart") {
+				t.Errorf("second: %v\n%s", err, out)
+			}
+			if mode == "-Rollback" {
+				h.build = "first"
+			}
+			h.waitForHelpers()
+			h.waitForAgent(old)
+			h.checkCertificate(true)
+		})
+	}
+}
+
+// A restart that starts late finds the task of a later re-enrolment under the
+// shared name. It leaves it, so when it cannot start the agent itself, the later
+// one still does.
+func TestWindowsReenrolLateRestartKeepsTask(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	path := func(name string) string { return filepath.Join(h.dir, name) }
+	h.publish("late-first")
+	h.render(helperPrefix(hold(path("helper"), path("helper-go")) +
+		"function Start-Service { Microsoft.PowerShell.Utility\\Write-Error 'fixture refusal' }\n" +
+		"function Start-Sleep { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds 100 }"))
+	h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+	waitFor(t, "the first restart to be held", 2*time.Minute, exists(path("helper")))
+
+	h.publish("late-second")
+	h.render("function New-ScheduledTaskTrigger([switch]$Once, $At) { ScheduledTasks\\New-ScheduledTaskTrigger -Once -At $At.AddSeconds(90) }\n")
+	h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+	if err := os.WriteFile(path("helper-go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the first restart to fail", 80*time.Second, func() bool { return strings.Contains(h.restartLog(), "fixture refusal") })
+	if !h.hasTask(h.restartTask) {
+		t.Error("the failed restart took the task of the later one with it")
+	}
+	waitFor(t, "the second restart", 3*time.Minute, func() bool { return !h.hasTask(h.restartTask) })
+	h.waitForHelpers()
+	h.waitForAgent(nil)
+	h.checkCertificate(true)
+}
+
+// The name of the task is known, and somebody else may have registered it. A
+// restart that did not register it does not touch it.
+func TestWindowsReenrolForeignTask(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	old := h.processes()
+	h.publish("foreign")
+	// Registering under the name fails, as it does on one that may not be
+	// removed, so the restart is a process that has no task.
+	h.render(fmt.Sprintf(`function Try-ScheduleRestart {
+Register-ScheduledTask -TaskName '%s' -Action (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c exit') -Description foreign | Out-Null
+return $false }
+function Test-Supervised { return $false }
+`, h.restartTask))
+	h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+	h.waitForAgent(old)
+	h.checkCertificate(true)
+	if got := powershell(t, "(Get-ScheduledTask -TaskName '"+h.restartTask+"').Description"); got != "foreign" {
+		t.Errorf("the task of somebody else is %q", got)
+	}
+}
+
+// What the restart opens it only opens in a directory that passes the checks
+// the installer made.
+func TestWindowsReenrolRestartChecksState(t *testing.T) {
+	for _, kind := range []string{"untrusted", "junction"} {
+		t.Run(kind, func(t *testing.T) {
+			h := newWinHarness(t, "system")
+			h.freshInstall()
+			old := h.processes()
+			path := func(name string) string { return filepath.Join(h.dir, name) }
+			h.publish("checked")
+			h.render(helperPrefix(hold(path("helper"), path("helper-go"))))
+			h.mustRun("the agent will restart in a few seconds", strings.Fields(reenrolArgs)...)
+			waitFor(t, "the restart to be held", 2*time.Minute, exists(path("helper")))
+			target := newVictim(t)
+			if kind == "untrusted" {
+				mustCommand(t, "icacls.exe", h.state, "/grant", "*S-1-5-32-545:(OI)(CI)M")
+			} else {
+				h.mustRun("removed.", "-Uninstall")
+				junction(t, h.state, target.dir)
+			}
+			os.Remove(filepath.Join(h.state, "restart.lock"))
+			if err := os.WriteFile(path("helper-go"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "the restart to end", 2*time.Minute, func() bool {
+				return powershell(t, "@(Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe' AND ProcessId <> $PID AND CommandLine LIKE '%-EncodedCommand%'\").Count") == "0"
+			})
+			for _, name := range []string{"restart.lock", "restart.log"} {
+				if exists(filepath.Join(h.state, name))() {
+					t.Errorf("%s was created in a directory that does not pass", name)
+				}
+			}
+			target.check(t)
+			if kind == "untrusted" {
+				h.sameAgent("after the refused restart", old)
+			}
+		})
+	}
+}
+
+// Run in a shell that lives on, the lock ends with the script.
+func TestWindowsReenrolLockInLivingShell(t *testing.T) {
+	h := newWinHarness(t, "system")
+	h.freshInstall()
+	for _, mode := range []string{"fails", "succeeds"} {
+		h.publish("shell-" + mode)
+		if mode == "fails" {
+			h.render("function Download-Binary { throw 'fixture failure' }\n")
+		}
+		cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fmt.Sprintf(
+			"try { & ([scriptblock]::Create((Get-Content -LiteralPath '%s' -Raw))) -Scope system -Yes %s } catch { \"caught: $_\" }\n"+
+				"$l = [IO.File]::Open('%s\\restart.lock', 'Open', 'ReadWrite', 'Delete'); $l.Dispose(); 'lock free'",
+			h.installPath, reenrolArgs, h.state))
+		cmd.Env = h.env
+		out, err := cmd.CombinedOutput()
+		text := string(out)
+		if err != nil || !strings.Contains(text, "lock free") || strings.Contains(text, "caught: fixture failure") != (mode == "fails") {
+			t.Errorf("%s: %v\n%s", mode, err, out)
+		}
+	}
+	h.waitForHelpers()
+	h.waitForAgent(nil)
+	h.checkCertificate(true)
 }
 
 func mustCommand(t *testing.T, name string, args ...string) string {
@@ -961,9 +1236,20 @@ func TestWindowsUninstallReportsFailure(t *testing.T) {
 
 // Directories below the state are exchanged for junctions, as fast as it goes,
 // while it is being deleted. Whether the deletion gets to its end is open; that
-// it stays inside is not.
+// it stays inside is not. Nothing is shown unless directories were exchanged, so
+// each deletion is repeated for a while and the exchanges meanwhile are counted.
 func TestWindowsUninstallRacingJunctions(t *testing.T) {
 	h := newWinHarness(t, "system")
+	deleting := filepath.Join(h.dir, "deleting")
+	h.render(fmt.Sprintf(`$realRemove = ${function:Remove-Tree}
+function Remove-Tree([string]$path, [switch]$LockDown) {
+    [IO.File]::WriteAllText('%[1]s', 'x')
+    $until = [DateTime]::UtcNow.AddSeconds(5)
+    do { $problems = & $realRemove $path -LockDown:$LockDown } while ([DateTime]::UtcNow -lt $until)
+    [IO.File]::Delete('%[1]s')
+    return $problems
+}
+`, deleting))
 	target := newVictim(t)
 	names := make([]string, 8)
 	for i := range names {
@@ -973,9 +1259,10 @@ func TestWindowsUninstallRacingJunctions(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stop atomic.Bool
-	done := make(chan int)
+	var before, during atomic.Int64
+	done := make(chan struct{})
 	go func() {
-		swaps := 0
+		defer close(done)
 		for !stop.Load() {
 			for _, name := range names {
 				// The same names as in the target, so that a path resolved
@@ -983,21 +1270,33 @@ func TestWindowsUninstallRacingJunctions(t *testing.T) {
 				os.MkdirAll(filepath.Join(name, "sub"), 0o700)
 				os.WriteFile(filepath.Join(name, "sub", "file"), nil, 0o600)
 				os.RemoveAll(name)
+				started := exists(deleting)()
 				if exec.Command("cmd.exe", "/c", "mklink", "/J", name, target.dir).Run() == nil {
-					swaps++
+					if started && exists(deleting)() {
+						during.Add(1)
+					} else {
+						before.Add(1)
+					}
 				}
 				os.Remove(name)
 			}
 		}
-		done <- swaps
 	}()
+	// Before the directories of the test go, or that fails as well.
+	defer func() { stop.Store(true); <-done }()
 	for range 3 {
+		before.Store(0)
+		during.Store(0)
+		waitFor(t, "directories being exchanged", time.Minute, func() bool { return before.Load() > 0 })
 		out, err := h.run("-Uninstall")
-		t.Logf("uninstall: %v\n%s", err, out)
+		t.Logf("%d exchanges before and %d during the deletion; uninstall: %v\n%s", before.Load(), during.Load(), err, out)
+		if during.Load() == 0 {
+			t.Fatal("nothing was exchanged during the deletion")
+		}
 		target.check(t)
 	}
 	stop.Store(true)
-	t.Logf("%d swaps", <-done)
+	<-done
 	target.check(t)
 }
 
