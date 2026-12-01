@@ -294,7 +294,7 @@ svc_stop() {
 # is not loaded. A user job ends up in user/UID rather than gui/UID when it was
 # loaded without a graphical login.
 launchd_loaded_in() {
-    for _dom in "$LAUNCH_DOMAIN" "user/$(id -u)"; do
+    for _dom in "$LAUNCH_DOMAIN" "user/$(exec 9>&-; id -u)"; do
         if [ "$_dom" != "$LAUNCH_DOMAIN" ] && [ "$SCOPE" != user ]; then continue; fi
         if launchctl print "$_dom/net.multissh.agent" >/dev/null 2>&1; then
             echo "$_dom"

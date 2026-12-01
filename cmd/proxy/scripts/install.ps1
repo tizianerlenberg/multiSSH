@@ -185,7 +185,8 @@ function Get-Manifest {
 # What was read before has to be read again after. The restart processes take
 # the same lock, and nothing waits for them while holding it.
 # Assert-Program ends the script over a file or directory that is a link, or that others
-# own or have any of these rights to.
+# own or have any of these rights to, or will have to what is created in it. CREATOR
+# OWNER there stands for whoever creates it.
 function Assert-Program($path, $rights) {
     $sid = [Security.Principal.SecurityIdentifier]
     $problem = "refusing $path; nothing was changed:"
@@ -201,7 +202,8 @@ function Assert-Program($path, $rights) {
     if ($owner -notin $trusted) { Die "$problem it belongs to $owner" }
     foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
         if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
-            -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+            -not ($rule.IdentityReference.Value -eq 'S-1-3-0' -and
+                ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) -and
             ([int]$rule.FileSystemRights -band $rights)) {
             Die "$problem $($rule.IdentityReference.Value) has access to it that only administrators should have"
         }

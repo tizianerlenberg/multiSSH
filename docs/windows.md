@@ -65,9 +65,10 @@ If that restart does not end the old agent it starts nothing beside it. This, an
 an agent that does not start again, leave a line in `restart.log`. The log and
 the lock of a system agent are in `C:\Program Files\multiSSH\restart`, which only
 SYSTEM and administrators have access to; a user agent has them in its state
-directory. An install directory that others may write to is refused, as is a file
-beside the lock that others have access to. A binary that cannot be replaced is
-put back, together with its `.prev`.
+directory. An install directory that others may write to is refused, also when
+its rules only give them that on what is created in it, as is a file beside the
+lock that others have access to. A binary that cannot be replaced is put back,
+together with its `.prev`.
 
 See [Update trust](operations.md#update-trust) for signed update checks and
 migration from older management scripts.

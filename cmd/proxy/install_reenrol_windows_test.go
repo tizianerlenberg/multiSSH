@@ -1020,15 +1020,24 @@ func TestWindowsReenrolLockDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before := powershell(t, h.snapshotCommand())
 	h.publish("writable")
 	for _, c := range []struct{ path, right string }{
-		{h.install, "W"}, {h.lockDir(), "W"}, {filepath.Join(h.lockDir(), "restart.lock"), "R"},
+		// The second gives no access to the directory, only to what is created in it.
+		{h.install, "(W)"}, {h.install, "(OI)(CI)(IO)(M)"},
+		{h.lockDir(), "(W)"}, {filepath.Join(h.lockDir(), "restart.lock"), "(R)"},
 	} {
-		mustCommand(t, "icacls.exe", c.path, "/grant", "*S-1-5-32-545:("+c.right+")")
+		mustCommand(t, "icacls.exe", c.path, "/grant", "*S-1-5-32-545:"+c.right)
 		h.mustRefuse("nothing was changed", strings.Fields(reenrolArgs)...)
 		mustCommand(t, "icacls.exe", c.path, "/remove:g", "*S-1-5-32-545")
 		if now, err := os.ReadFile(h.bin); err != nil || !bytes.Equal(now, image) {
 			t.Errorf("the refused installation changed the binary (%v)", err)
+		}
+		if now := powershell(t, h.snapshotCommand()); now != before {
+			t.Errorf("the refused installation changed something\nbefore: %s\nnow: %s", before, now)
+		}
+		if exists(h.bin + ".new")() {
+			t.Error("the refused installation downloaded the binary")
 		}
 	}
 	h.sameAgent("after the refusals", old)

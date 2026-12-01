@@ -1062,6 +1062,8 @@ func TestInstallerLockEndsDespiteAHangingCommand(t *testing.T) {
 		// Only once loginctl has answered, so that it is the argument of enable-linger.
 		{"linux", "id", "-un"},
 		{"darwin", "launchctl", "print"}, {"darwin", "launchctl", "bootstrap"},
+		// Only with the new plist written, so that it is the one that looks for the job.
+		{"darwin", "id", "-u"},
 	} {
 		t.Run(c.tool+" "+c.args, func(t *testing.T) {
 			h := newReenrolHarness(t, c.goos, "user", false)
@@ -1072,7 +1074,10 @@ func TestInstallerLockEndsDespiteAHangingCommand(t *testing.T) {
 				h.stubTool(c.tool, "echo no\n")
 			}
 			asked := ""
-			if c.tool == "id" {
+			if c.tool == "id" && c.goos == "darwin" {
+				h.stubTool("id", "PATH=/bin:/usr/bin; exec id \"$@\"\n")
+				asked = "[ -e '" + h.unit + ".new' ] && "
+			} else if c.tool == "id" {
 				answered := filepath.Join(h.dir, "answered")
 				h.stubTool("loginctl", "echo no; : > '"+answered+"'\n")
 				h.stubTool("id", "PATH=/bin:/usr/bin; exec id \"$@\"\n")
