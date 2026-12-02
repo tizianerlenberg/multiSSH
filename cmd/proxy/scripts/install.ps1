@@ -289,6 +289,12 @@ function Start-Agent($argline) {
 function Get-RestartArguments {
     $manage = (Join-Path $StateDir 'manage.ps1').Replace("'", "''")
     $inner = "& ([scriptblock]::Create((Get-Content -LiteralPath '$manage' -Raw))) -StartOnly -Scope $Scope"
+    # A user install is found through LOCALAPPDATA, which a task or a process
+    # created by WMI need not have as this one does.
+    if ($Scope -eq 'user') {
+        $local = (Split-Path -Parent $InstallDir).Replace("'", "''")
+        $inner = "`$env:LOCALAPPDATA = '$local'; $inner"
+    }
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
     return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $enc"
 }
