@@ -45,9 +45,13 @@ the candidate's first successful registration. A failed start, timeout or
 interrupted trial therefore leaves the previous binary ready to start. On
 success, the supervisor saves the outgoing binary as `.prev` and renames the
 candidate into place. On Linux and macOS it re-executes the service process
-in place. On Windows it moves the running image out of the way first, then
-uses the installed service or task's restart-on-failure action to reload the
-supervisor.
+in place. On Windows it moves the running image out of the way first. The
+service then exits and its restart-on-failure action reloads the supervisor. A
+scheduled task cannot do this: Task Scheduler's restart settings only cover a
+task that fails to launch, not one whose process exits (issue #35). The task's
+supervisor therefore keeps running from the old image, as a direct run does,
+and only the worker runs the new release until the next logon. Backups that
+this supervisor still maps cannot be deleted; the next update removes them.
 
 The proxy answers the existing SSH keepalive after inserting the agent into
 its registry. The agent uses the reply to confirm registration. Releases ride
