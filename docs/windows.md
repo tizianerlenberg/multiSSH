@@ -47,7 +47,12 @@ for yourself *from* an elevated shell, say.
 A fresh system install requires an unused state path. If the installer finds
 an existing directory without a manifest, review it and move it aside before
 retrying. Updates and `-Reenroll` can reuse state from an installation whose
-manifest and files pass the ownership and access checks.
+manifest and files pass the ownership and access checks. State that does not
+pass cannot be repaired; see [Updating agents](operations.md#updating-agents).
+
+`-Reenroll`, or an install over a running agent, updates the service or task
+first and restarts the agent last. A system agent from before the service, which
+ran as a scheduled task, becomes a service and the task is removed.
 
 See [Update trust](operations.md#update-trust) for signed update checks and
 migration from older management scripts.

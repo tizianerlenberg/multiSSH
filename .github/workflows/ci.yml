@@ -62,6 +62,41 @@ jobs:
       - run: go test -v -run '^TestWindowsSystemInstallerState$' ./cmd/proxy
       - run: go test -v -run '^TestWindowsInstallerRollback$' ./cmd/proxy
 
+  # Installs, re-enrols and uninstalls the real agent on the runner: the service,
+  # the scheduled tasks and the system directories. Never set this variable on a
+  # machine that is not thrown away afterwards.
+  windows-install:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -v -timeout 45m -run '^TestWindows(Reenrol|Untrusted|Uninstall)' ./cmd/proxy
+        env:
+          MULTISSH_TEST_WINDOWS_INSTALL: "1"
+
+  # The same for systemd, with the installer running inside the agent's cgroup.
+  systemd-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -c -o installer.test ./cmd/proxy
+      - name: system scope
+        run: sudo env MULTISSH_TEST_SYSTEMD=system ./installer.test -test.v -test.run '^TestReenrolOnRealSystemd$'
+      - name: user scope
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            [ -S "$XDG_RUNTIME_DIR/bus" ] && break
+            sleep 1
+          done
+          MULTISSH_TEST_SYSTEMD=user ./installer.test -test.v -test.run '^TestReenrolOnRealSystemd$'
+
   scripts:
     runs-on: ubuntu-latest
     steps:

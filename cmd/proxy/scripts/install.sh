@@ -255,11 +255,13 @@ svc_stop() {
         darwin-*)     launchctl bootout "$LAUNCH_DOMAIN/net.multissh.agent" 2>/dev/null || true ;;
     esac
 }
-svc_start() {
+# svc_enable registers the unit as it is now on disk, without touching an agent
+# that is running. svc_start also starts one that is not.
+svc_enable() {
     case "$OS-$SCOPE" in
-        linux-system) systemctl daemon-reload; systemctl enable --now "$(svc_name)" ;;
+        linux-system) systemctl daemon-reload; systemctl enable "$(svc_name)" ;;
         linux-user)
-            systemctl --user daemon-reload; systemctl --user enable --now "$(svc_name)"
+            systemctl --user daemon-reload; systemctl --user enable "$(svc_name)"
             # Without lingering the user manager is torn down at logout and not
             # started until the next login, so the agent is absent for exactly
             # the machine states a rescue tool exists for: nobody logged in.
@@ -273,6 +275,13 @@ svc_start() {
                 fi
             fi
             ;;
+    esac
+}
+svc_start() {
+    svc_enable
+    case "$OS-$SCOPE" in
+        linux-system) systemctl start "$(svc_name)" ;;
+        linux-user)   systemctl --user start "$(svc_name)" ;;
         darwin-*)
             mkdir -p "$(dirname "$PLIST")"
             launchctl bootstrap "$LAUNCH_DOMAIN" "$PLIST" 2>/dev/null || launchctl load "$PLIST"
@@ -290,6 +299,54 @@ svc_restart() {
         linux-user)   systemctl --user restart "$(svc_name)" ;;
         darwin-*)     launchctl kickstart -k "$LAUNCH_DOMAIN/net.multissh.agent" ;;
     esac
+}
+
+# svc_reload_restart is svc_restart for a changed unit or plist: the last thing a
+# re-enrolment does, for the same reason. systemd has the new unit by now.
+# launchd keeps the arguments a job was loaded with, so the job has to be booted
+# out and loaded again. That ends the session this may run in, and launchd kills
+# the agent's whole process group with it, so a one-shot job of its own does it,
+# or, if launchd refuses that, a background process. bootstrap is refused until
+# the old job is gone, hence the retries. A failure leaves a line in restart.log.
+svc_reload_restart() {
+    [ "$OS" = darwin ] || { svc_restart; return; }
+    # shellcheck disable=SC2016
+    _cmd='sleep 1
+launchctl bootout "$1/net.multissh.agent"
+i=0
+until launchctl bootstrap "$1" "$2"; do
+    i=$((i + 1))
+    if [ "$i" -ge 30 ]; then
+        echo "$(date) restart failed; run: launchctl bootstrap $1 $2" >> "$3"
+        break
+    fi
+    sleep 1
+done
+launchctl bootout "$1/net.multissh.agent.restart" 2>/dev/null
+exit 0'
+    _job="$STATE/restart.plist"
+    _log="$STATE/restart.log"
+    cat > "$_job" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>net.multissh.agent.restart</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>$(printf '%s' "$_cmd" | xml_escape)</string>
+    <string>restart</string>
+    <string>$(printf '%s' "$LAUNCH_DOMAIN" | xml_escape)</string>
+    <string>$(printf '%s' "$PLIST" | xml_escape)</string>
+    <string>$(printf '%s' "$_log" | xml_escape)</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+    chmod 0600 "$_job"
+    launchctl bootout "$LAUNCH_DOMAIN/net.multissh.agent.restart" >/dev/null 2>&1 || true
+    launchctl bootstrap "$LAUNCH_DOMAIN" "$_job" 2>/dev/null ||
+        nohup /bin/sh -c "$_cmd" restart "$LAUNCH_DOMAIN" "$PLIST" "$_log" >/dev/null 2>&1 </dev/null &
 }
 
 # set_manifest_version rewrites just the version line, leaving the paths and
@@ -692,11 +749,25 @@ chmod 0600 "$MANIFEST"
 # Keep a copy so update and uninstall work with the proxy gone.
 save_manage_copy
 
-svc_start
+# Also without --reenroll: an agent can run without a manifest to say so.
+RESTART=
+case "$OS-$SCOPE" in
+    linux-system) systemctl is-active --quiet "$(svc_name)" 2>/dev/null && RESTART=1 ;;
+    linux-user)   systemctl --user is-active --quiet "$(svc_name)" 2>/dev/null && RESTART=1 ;;
+    darwin-*)     launchctl print "$LAUNCH_DOMAIN/net.multissh.agent" >/dev/null 2>&1 && RESTART=1 ;;
+esac
+[ -z "$REENROLL" ] || RESTART=1
+if [ -n "$RESTART" ]; then
+    svc_enable
+    DONE='installed; restarting the running agent'
+else
+    svc_start
+    DONE='installed and running'
+fi
 
 cat <<EOF
 
-  installed and running
+  $DONE
 
   canonical  $CANONICAL      always works
   friendly   $(printf "%-22s" "$FRIENDLY") yours unless another machine already holds it
@@ -713,3 +784,8 @@ cat <<EOF
   rather than no agent at all.
 
 EOF
+
+# Last: run over the agent's own tunnel, this ends the script.
+if [ -n "$RESTART" ]; then
+    svc_reload_restart
+fi

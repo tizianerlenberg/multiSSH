@@ -409,6 +409,15 @@ The operational properties:
   about whether it may register; `update-agents.sh` selects and judges a target
   matched only by revision by its hash. New agents run on the proxy from before
   the revision, and old agents on this one, as the binaries of that commit
+- a re-enrolment, or an install over a running agent, ends with the agent
+  restarted with the new binary, certificate and arguments, and nothing stops
+  the old one before the last file is written: run as a child of the agent, for
+  Linux and macOS in both scopes against stand-ins for `systemctl` and
+  `launchctl`, on a real systemd in both scopes in CI, and on a Windows runner
+  for the service, the user task and a system agent still running as a task
+- Windows system state that others have access to is refused for everything
+  but `-Uninstall`, which reads nothing in it and leaves it in place; tested on
+  a Windows runner with a planted manifest and links
 - `/healthz` reports without naming a single target
 - a withdrawn enrolment password stops working on reload, and a corrupt
   password file leaves the previous set in force rather than disabling enrolment
@@ -480,7 +489,7 @@ and POSIX update paths** described under [Update trust](operations.md#update-tru
 | | Issue | Impact |
 |---|---|---|
 | 🔴 | The agent is **not code signed**. On Windows with Smart App Control enforced it can be blocked from starting, which shows up only as scheduled task result `0x800704C7` and an agent that never reconnects. | The installer strips the Mark of the Web and warns when Smart App Control is on. A real fix needs a code-signing certificate. |
-| 🟡 | Windows: a machine-wide install is a real service; a user install is a scheduled task, because creating a service needs rights a user does not have. | The user-scope agent restarts three times on failure and stops when you log out. |
+| 🟡 | Windows: a machine-wide install is a real service; a user install is a scheduled task, because creating a service needs rights a user does not have. | The user-scope agent stops when you log out. Task Scheduler was not seen to restart its task after the process was killed ([#35](https://github.com/tizianerlenberg/multiSSH/issues/35)). |
 | 🟡 | `wss://` to a bare IP does not override TLS SNI, so `-proxy-host` alone is not enough to bypass DNS over TLS. | Works for `ws://` behind a TLS-terminating reverse proxy; direct `wss://` needs a resolvable name. |
 | 🟡 | Processes a session starts survive disconnect, on both platforms. | Deliberate on Unix, as under a normal sshd. On Windows a Job Object would fix it, but it interrupted the original script-based restart. The signed updater now runs its trial outside the SSH session. |
 | 🟡 | Everyone with a user key reaches every target. No ACLs. | Fine for one operator; wrong the moment a second key is added for someone else. |

@@ -26,7 +26,11 @@ restarted — by which point the update is already committed. If the script is
 killed before that, the old agent is still running and the next restart picks
 up the new binary. There is no window in which the machine has neither.
 
-`--uninstall` is ordered the same way, for the same reason.
+`--uninstall` is ordered the same way, for the same reason, and so is
+`--reenroll`: unit and manifest are written and the summary printed before the
+restart that may end the script. launchd keeps the arguments a job was loaded
+with, so its job is booted out and loaded again, by a one-shot job of its own
+outside the agent's process group.
 
 The outgoing binary is kept as `.prev`, so `--rollback` works, over the tunnel,
 without the proxy.
