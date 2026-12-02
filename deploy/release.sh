@@ -95,5 +95,11 @@ for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64;
     chmod 0644 "$from/manifest.json"
     mv -f "$from/manifest.json" "$to/"
 done'
-ssh -T "$host" "sh -c '$publish' sh $dist $channel" < "$work/releases.tar"
+# The account that owns the distribution directory, when the SSH login cannot
+# write it: the upload then runs through passwordless sudo as that user.
+as_user=${MULTISSH_RELEASE_SUDO_USER:-}
+case "$as_user" in *[!a-z0-9_-]*) die "unsupported character in the sudo user" ;; esac
+sudo=
+[ -z "$as_user" ] || sudo="sudo -n -u $as_user "
+ssh -T "$host" "${sudo}sh -c '$publish' sh $dist $channel" < "$work/releases.tar"
 echo "published $channel version $version"
