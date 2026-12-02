@@ -10,7 +10,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      # With the history: e2e/compat_test.go builds an earlier commit.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -40,6 +43,13 @@ jobs:
           go-version-file: go.mod
       - run: sh deploy/build.sh dist
       - run: ls -l dist
+      # What the proxy looks for in each build, whatever platform it is for.
+      - name: every build carries its source revision
+        run: |
+          rev=$(git rev-parse HEAD)
+          for f in dist/*; do
+            grep -qaF "multissh-source-revision:$rev:" "$f" || { echo "$f is not stamped"; exit 1; }
+          done
 
   windows-updates:
     runs-on: windows-latest

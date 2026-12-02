@@ -205,6 +205,9 @@ type registration struct {
 	proto    int
 	build    string
 	platform string
+	// revision and arch are the agent's own word, for display; see served.
+	revision string
+	arch     string
 	// origin is how the certificate was issued; see origin.go.
 	origin string
 }
@@ -217,6 +220,8 @@ type target struct {
 	FP        string
 	Build     string
 	Platform  string
+	Revision  string
+	Arch      string
 	Origin    string
 }
 
@@ -307,6 +312,8 @@ func (r *registry) listing() []target {
 			FP:        reg.fp,
 			Build:     reg.build,
 			Platform:  reg.platform,
+			Revision:  reg.revision,
+			Arch:      reg.arch,
 			Origin:    reg.origin,
 		})
 	}
@@ -344,7 +351,7 @@ func main() {
 		publicURL  = flag.String("public-url", "", "how targets reach this proxy, e.g. https://multissh.example.com; enables the installer")
 		enrolValid = flag.Duration("enrol-validity", 0, "lifetime of issued certificates; 0 never expires")
 		enrolOff   = flag.Bool("disable-enrol", false, "switch /enroll off: machines are added only with -sign; the installer still updates existing ones")
-		sshHost    = flag.String("ssh-host", "", "how users reach the ssh listener, e.g. proxy.example.com -p 2022; shown on the landing page and by `ssh proxy find|config`")
+		sshHost    = flag.String("ssh-host", "", "how users reach the ssh listener, e.g. proxy.example.com -p 2022; shown on the landing page, in the listing and by `ssh proxy find|config`")
 		staleAfter = flag.Duration("stale-after", 30*24*time.Hour, "flag targets not seen for this long as stale")
 		maxUsers   = flag.Int("max-user-connections", 64, "connections in flight on the user listener; 0 is unlimited")
 		maxAgents  = flag.Int("max-agent-connections", 2048, "connections in flight on the agent listener; 0 is unlimited")
@@ -727,7 +734,7 @@ func main() {
 	// know the address instead of printing a wrong one.
 	userFacing, err := parseSSHHost(*sshHost)
 	if err != nil {
-		log.Printf("%v; find and config will say the address is unknown", err)
+		log.Printf("%v; the listing, find and config will say the address is unknown", err)
 	}
 
 	serve(*userAddr, "user", userCfg, func(c *ssh.ServerConn, chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request) {
@@ -877,6 +884,7 @@ func agentAuth(caPub ssh.PublicKey, revoked *revocations, floor int) func(ssh.Co
 				fp, c.RemoteAddr(), c.User())
 			return nil, fmt.Errorf("the canonical name does not match the key the certificate is on")
 		}
+		revision, arch := sshx.ParseAgentRevision(c.ClientVersion())
 		// Principals are [canonical, friendly]; the friendly one is a
 		// request, granted later only if unclaimed.
 		ext := map[string]string{
@@ -885,6 +893,8 @@ func agentAuth(caPub ssh.PublicKey, revoked *revocations, floor int) func(ssh.Co
 			"proto":     strconv.Itoa(proto),
 			"build":     sshx.ParseAgentBuild(c.ClientVersion()),
 			"platform":  sshx.ParseAgentPlatform(c.ClientVersion()),
+			"revision":  revision,
+			"arch":      arch,
 			// Read from the certificate the authority signed, so the
 			// agent cannot choose it.
 			"origin": certOrigin(cert),
@@ -1032,12 +1042,12 @@ func serveHealth(reg *registry, seen *sightings, revoked *revocations, dist *dis
 		known := seen.known()
 		stale := seen.staleSince(time.Now().Add(-staleAfter))
 
+		// Counted as the listing shows it, a match by revision included.
 		outdated := 0
-		if current := dist.builds(); len(current) > 0 {
-			for _, t := range list {
-				if t.Build != "" && !current[t.Build] {
-					outdated++
-				}
+		offer := dist.served()
+		for _, t := range list {
+			if offer.state(t) == stateOutdated {
+				outdated++
 			}
 		}
 
@@ -1122,6 +1132,8 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 	proto, _ := strconv.Atoi(conn.Permissions.Extensions["proto"])
 	build := conn.Permissions.Extensions["build"]
 	platform := conn.Permissions.Extensions["platform"]
+	revision := conn.Permissions.Extensions["revision"]
+	arch := conn.Permissions.Extensions["arch"]
 	origin := conn.Permissions.Extensions["origin"]
 
 	// Agents are spoken to, not listened to.
@@ -1133,7 +1145,7 @@ func handleAgent(reg *registry, book *ledger, seen *sightings, conn *ssh.ServerC
 
 	// The canonical name is derived from the agent's own host key, so a clash
 	// here means someone ground a key or replayed a certificate. Refuse.
-	entry := &registration{conn: conn, fp: fp, proto: proto, build: build, platform: platform, origin: origin}
+	entry := &registration{conn: conn, fp: fp, proto: proto, build: build, platform: platform, revision: revision, arch: arch, origin: origin}
 	if err := reg.add(canonical, entry); err != nil {
 		log.Printf("REFUSING agent from %s: %v; arriving key %s", conn.RemoteAddr(), err, fp)
 		conn.Close()
@@ -1268,8 +1280,7 @@ func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter 
 	}
 	defer ch.Close()
 	staleBefore := time.Now().Add(-staleAfter)
-	current := dist.builds()
-	knowBuilds := len(current) > 0
+	offer := dist.served()
 	pty := false
 
 	for req := range reqs {
@@ -1308,7 +1319,7 @@ func serveListing(reg *registry, seen *sightings, dist *distributor, staleAfter 
 				continue
 			}
 			list := reg.listing()
-			io.WriteString(ch, renderListing(list, notConnected(list, seen), current, knowBuilds, staleBefore, staleAfter))
+			io.WriteString(ch, renderListing(list, notConnected(list, seen), offer, user, addr, staleBefore, staleAfter))
 			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 			return
 		default:
@@ -1360,21 +1371,46 @@ func describeBuild(build string) string {
 	return build
 }
 
-// buildState says whether a target is running a binary this proxy still serves,
+// served is what this proxy has on offer: the short hashes of its builds, and
+// the source revision of each dist build by platform ("linux-amd64").
+type served struct {
+	builds    map[string]bool
+	revisions map[string]string
+}
+
+const (
+	stateCurrent  = "current"
+	stateOutdated = "OUTDATED"
+	// revisionShown is how much of a revision the listing prints.
+	revisionShown = 12
+)
+
+// state says whether a target is running a binary this proxy still serves,
 // which is the question an upgrade sweep asks.
 //
 // Silence when the proxy serves no builds: with nothing to compare against
 // every agent would be labelled outdated, which is worse than saying nothing.
 // Silence too when the agent sent no build ID, since that means it predates
 // build reporting rather than that it is behind.
-func buildState(build string, current map[string]bool, know bool) string {
+//
+// Another binary built from the same source is current too, and says so in
+// words of its own: that is a Nix build, whose hash can never match. The
+// revision is compared with the one of the proxy's build for that very
+// platform, since dist may hold builds of different ages. It is only the
+// agent's word, so this is display only. Written without a space, so that
+// deploy/update-agents.sh, this version's and every older one, does not read
+// the word "current" in it: such a target is swept like any other whose hash
+// does not match, and its state is no proof that an update worked.
+func (s served) state(t target) string {
 	switch {
-	case !know || build == "":
+	case len(s.builds) == 0 || t.Build == "":
 		return ""
-	case current[build]:
-		return "current"
+	case s.builds[t.Build]:
+		return stateCurrent
+	case t.Revision != "" && s.revisions[t.Platform+"-"+t.Arch] == t.Revision:
+		return stateCurrent + "(nix, " + t.Revision[:min(len(t.Revision), revisionShown)] + ")"
 	default:
-		return "OUTDATED"
+		return stateOutdated
 	}
 }
 

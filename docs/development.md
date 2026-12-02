@@ -31,6 +31,21 @@ that surfaces as an inexplicable failure months later.
   not match its struct exactly — so adding a field directly would break every
   agent already in the field. There is a test that fails if that ever stops
   being true.
+- The agent's **source revision** travels the other way, agent to proxy, where
+  there is no such payload. It is a comment in the identification string, which
+  the RFC separates from the version with a space:
+  `SSH-2.0-multissh_agent_2_<build>_linux rev=<40 hex> arch=amd64`. The fields
+  before the space are positional, and a proxy from before the revision would
+  take a further `_field` for part of the platform and drop both; the comment it
+  has always cut off before parsing. An unstamped agent sends the string it
+  always sent. So neither side needs a protocol version, and proxies and agents
+  can be upgraded in any order. The revision is display only (see
+  [security](security.md#the-source-revision)). A later field is appended after
+  another space, and the whole string stays below 253 characters.
+  `internal/sshx/revision_test.go` keeps a frozen copy of the older parser, and
+  `e2e/compat_test.go` builds the commit before the revision with
+  `git archive` and runs its proxy and agent against today's; it is skipped in a
+  clone without that commit, and fails there in CI.
 - Agent certificates may carry **extensions** the proxy reads, such as the
   origin marker (see [Two trust classes](security.md#two-trust-classes)).
   Extensions are non-critical: agents never inspect them and an implementation
@@ -55,6 +70,12 @@ Run `deploy/check.sh` before pushing. Two of CI's checks need tools that are on
 neither a development machine nor the proxy — `shellcheck` and a PowerShell
 parse — so they are easy to push and forget. The script runs both through a
 container, or says plainly that it skipped them.
+
+`deploy/build.sh` and the flake stamp the commit into the agent
+(`-X main.sourceStamp=multissh-source-revision:<40 hex>:`), from a clean
+checkout only. The prefix is what the proxy finds the commit by in the builds it
+serves. `deploy/release.sh` builds through `build.sh`; a release built from a
+dirty tree carries none.
 
 Deployment lives in `deploy/`: `push.sh` (build and ship to the proxy host),
 `install-proxy.sh` (run there, idempotent), `update-agents.sh` (roll a build

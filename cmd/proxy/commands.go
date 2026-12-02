@@ -118,6 +118,35 @@ func (a proxyAddr) jumpSpec(user string) string {
 	return host
 }
 
+// sshCommand renders the command that reaches the proxy itself, without
+// anything to run there. The same rules as jumpSpec, in ssh's other spelling.
+func (a proxyAddr) sshCommand(user string) string {
+	if a.host == "" {
+		return "ssh <this proxy>"
+	}
+	cmd := "ssh "
+	if a.port != 0 {
+		cmd += "-p " + strconv.Itoa(a.port) + " "
+	}
+	if safeUser(user) {
+		cmd += user + "@"
+	}
+	return cmd + a.host
+}
+
+// connectCommand is what to type to reach a target, for find and the listing.
+// An IPv6 address is in brackets, which zsh, and bash with failglob, take for
+// a pattern, so then the argument is quoted. The rest never needs it: the
+// user, host and name have been checked against patterns without such
+// characters.
+func connectCommand(user string, addr proxyAddr, e entry) string {
+	jump := addr.jumpSpec(user)
+	if strings.Contains(jump, "[") {
+		jump = "'" + jump + "'"
+	}
+	return "ssh -J " + jump + " " + e.connectName()
+}
+
 func safeUser(u string) bool { return userRe.MatchString(u) }
 
 // entry is one target as the commands see it: online or merely remembered.
@@ -229,7 +258,7 @@ func findTargets(term, user string, addr proxyAddr, all []entry) commandResult {
 		}
 		fmt.Fprintf(&b, "\n  %s\n", originNote(e.origin))
 		b.WriteString("  to connect:\n")
-		fmt.Fprintf(&b, "  ssh -J %s %s\n", addr.jumpSpec(user), e.connectName())
+		fmt.Fprintf(&b, "  %s\n", connectCommand(user, addr, e))
 	}
 	if n == 0 {
 		// The term is the client's own input, but it is still quoted so a

@@ -42,10 +42,13 @@ var platformName = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 
 // distributor serves agent binaries from a directory and knows their hashes.
 type distributor struct {
-	dir     string
-	mu      sync.RWMutex
-	hashes  map[string]string // "linux-amd64" -> sha256
-	version string
+	dir    string
+	mu     sync.RWMutex
+	hashes map[string]string // "linux-amd64" -> sha256
+	// revisions is the source revision each of those builds is stamped with,
+	// where it is; see served.
+	revisions map[string]string
+	version   string
 }
 
 func newDistributor(dir string) *distributor {
@@ -62,7 +65,7 @@ func (d *distributor) scan() {
 	if err != nil {
 		return
 	}
-	h := map[string]string{}
+	h, revs := map[string]string{}, map[string]string{}
 	combined := sha256.New()
 	var names []string
 	for _, e := range entries {
@@ -73,34 +76,42 @@ func (d *distributor) scan() {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		sum, err := hashFile(filepath.Join(d.dir, name))
+		sum, rev, err := inspectBuild(filepath.Join(d.dir, name))
 		if err != nil {
 			continue
 		}
 		h[name] = sum
+		if rev != "" {
+			revs[name] = rev
+		}
 		fmt.Fprintf(combined, "%s:%s\n", name, sum)
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.hashes = h
+	d.hashes, d.revisions = h, revs
 	d.version = "none"
 	if len(h) > 0 {
 		d.version = hex.EncodeToString(combined.Sum(nil))[:12]
 	}
 }
 
-func hashFile(path string) (string, error) {
+// inspectBuild hashes one build and reads the source revision it is stamped
+// with, which is the very one an agent running it would report. Both come from
+// the same pass over the file, so they describe the same bytes. No build is
+// executed, and one for another platform reads the same way.
+func inspectBuild(path string) (sum, revision string, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer f.Close()
-	sum := sha256.New()
-	if _, err := io.Copy(sum, f); err != nil {
-		return "", err
+	hash := sha256.New()
+	var stamp sshx.StampScanner
+	if _, err := io.Copy(io.MultiWriter(hash, &stamp), f); err != nil {
+		return "", "", err
 	}
-	return hex.EncodeToString(sum.Sum(nil)), nil
+	return hex.EncodeToString(hash.Sum(nil)), stamp.Revision(), nil
 }
 
 // builds is the set of short build IDs this proxy is currently serving.
@@ -116,6 +127,19 @@ func (d *distributor) builds() map[string]bool {
 	d.mu.RUnlock()
 	d.addReleaseBuilds(out)
 	return out
+}
+
+// served is what the listing compares agents with: the builds on offer, and
+// the source revision of each dist build by platform. Signed releases
+// count as builds but contribute no revision.
+func (d *distributor) served() served {
+	s := served{builds: d.builds(), revisions: map[string]string{}}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for platform, rev := range d.revisions {
+		s.revisions[platform] = rev
+	}
+	return s
 }
 
 func (d *distributor) snapshot() (map[string]string, string) {

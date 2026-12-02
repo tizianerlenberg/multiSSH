@@ -253,7 +253,7 @@ $ ssh proxy
 
  ONLINE (2)
 
-   -- signed offline (1)
+   -- signed by the operator (1)
 
    homeserver  homeserver.4kfq2wtnbxue  linux  v2 current
        host key  SHA256:/XmRlLQzuatMnjzd87t4qacwiU+MNBNBwdkce60vTz4
@@ -265,7 +265,7 @@ $ ssh proxy
 
  NOT CONNECTED (1)
 
-   -- signed offline (1)
+   -- signed by the operator (1)
 
    ! oldbox.7hs3kqp2mfxa    last seen 94d ago
 
@@ -273,7 +273,8 @@ $ ssh proxy
 
  CONNECT
 
-   ssh -J <thisproxy> user@homeserver
+   ssh -J you@proxy.example.net:2022 homeserver
+   to find others: ssh -p 2022 you@proxy.example.net find <term>, or config for ~/.ssh/config
 
 $ ssh -J proxy you@homeserver
 you@target:~$
@@ -288,12 +289,13 @@ derived from it — and the handle [`-revoke`](docs/security.md#revoking-a-machi
 takes. One key per machine; [why one is enough](docs/design-notes.md#one-key-per-machine).
 
 `v2` is the agent's protocol version, and `current`/`OUTDATED` says whether the
-machine runs a binary this proxy still serves — see
+machine runs a binary this proxy still serves. `current(nix, <rev>)` is another
+binary that says it was built from the same source, as a Nix build does — see
 [updating agents](docs/operations.md#updating-agents).
 
-Machines are grouped by how their certificate was issued: **signed offline**
-with `-sign` first, then **enrolled with a password** through `/enroll`, each
-tagged with the password it used. A machine someone enrolled with a leaked
+Machines are grouped by how their certificate was issued: **signed by the
+operator** with `-sign` first, then **enrolled with a password** through
+`/enroll`, each tagged with the password it used. A machine someone enrolled with a leaked
 password, named like one of yours, lands in the second group rather than
 beside your own. Certificates issued before this marking existed carry no
 origin and are listed as **origin not recorded**; see
@@ -307,7 +309,7 @@ many. No terminal or console is involved; each is an ordinary `exec`.
 ```bash
 $ ssh proxy find home
 homeserver.4kfq2wtnbxue  (homeserver)  linux
-  signed offline
+  signed by the operator
   to connect:
   ssh -J you@proxy.example.net:2022 homeserver
 
@@ -323,7 +325,7 @@ connect to the canonical name, so the block keeps reaching the same machine
 even if the friendly name is later granted to another one. Machines that are
 remembered but not connected are included under their canonical name. Both
 mark each machine with its origin (a line in `find`, a comment in `config`)
-and list offline-signed machines first.
+and list operator-signed machines first.
 
 The proxy's address in that output comes from `-ssh-host` (`host`,
 `host:port` or `host -p port`), and the user from the name you connected

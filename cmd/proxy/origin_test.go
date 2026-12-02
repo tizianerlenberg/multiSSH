@@ -172,7 +172,7 @@ var originMissing = []sighting{
 }
 
 func TestListingHasASectionPerOrigin(t *testing.T) {
-	out := strings.ReplaceAll(renderListing(originList, originMissing, nil, false, time.Now().Add(-48*time.Hour), 48*time.Hour), "\r\n", "\n")
+	out := strings.ReplaceAll(renderListing(originList, originMissing, served{}, "me", knownAddr, time.Now().Add(-48*time.Hour), 48*time.Hour), "\r\n", "\n")
 
 	online, offline, ok := strings.Cut(out, " NOT CONNECTED (2)")
 	if !ok {
@@ -194,11 +194,11 @@ func TestListingHasASectionPerOrigin(t *testing.T) {
 		}
 	}
 	order(online,
-		"-- signed offline (1)", "nas.aaaaaaaaaaaa",
+		"-- signed by the operator (1)", "nas.aaaaaaaaaaaa",
 		"-- enrolled with a password (1)", "laptop.bbbbbbbbbbbb",
 		"-- origin not recorded (1)", "old.cccccccccccc")
 	order(offline,
-		"-- signed offline (1)", "gone.dddddddddddd",
+		"-- signed by the operator (1)", "gone.dddddddddddd",
 		"-- enrolled with a password (1)", "lost.eeeeeeeeeeee")
 	if !strings.Contains(online, `password "office.2026"`) {
 		t.Errorf("the enrolled row does not name its password:\n%s", online)
@@ -207,11 +207,11 @@ func TestListingHasASectionPerOrigin(t *testing.T) {
 		t.Errorf("want the password tag on both enrolled rows:\n%s", out)
 	}
 	// Legacy certificates are explained rather than silently filed.
-	if !strings.Contains(out, "may have been signed offline or enrolled with a password") {
+	if !strings.Contains(out, "may have been signed by the operator or enrolled with a password") {
 		t.Errorf("unmarked machines are not explained:\n%s", out)
 	}
 	// The CONNECT example picks an offline-signed machine.
-	if !strings.Contains(out, "user@nas\n") {
+	if !strings.Contains(out, "ssh -J me@proxy.example.net:2022 nas\n") {
 		t.Errorf("the example does not use the first, offline-signed machine:\n%s", out)
 	}
 }
@@ -243,7 +243,7 @@ func TestDeployScriptsStillReadTheGroupedListing(t *testing.T) {
 	if _, err := exec.LookPath("awk"); err != nil {
 		t.Skip("no awk")
 	}
-	listing := strings.ReplaceAll(renderListing(originList, originMissing, nil, false, time.Now().Add(-48*time.Hour), 48*time.Hour), "\r\n", "\n")
+	listing := strings.ReplaceAll(renderListing(originList, originMissing, served{}, "me", knownAddr, time.Now().Add(-48*time.Hour), 48*time.Hour), "\r\n", "\n")
 	run := func(prog string) string {
 		t.Helper()
 		cmd := exec.Command("awk", prog)
@@ -274,7 +274,7 @@ func TestDeployScriptsStillReadTheGroupedListing(t *testing.T) {
 func TestFindAndConfigMarkEachEntry(t *testing.T) {
 	res := runCommand("find .", "me", knownAddr, originList, originMissing)
 	for _, w := range []string{
-		"nas.aaaaaaaaaaaa  (nas)  linux\n  signed offline\n",
+		"nas.aaaaaaaaaaaa  (nas)  linux\n  signed by the operator\n",
 		"laptop.bbbbbbbbbbbb  (laptop)  linux\n  enrolled with password \"office.2026\"\n",
 		"old.cccccccccccc  windows\n  origin not recorded",
 	} {
@@ -288,9 +288,9 @@ func TestFindAndConfigMarkEachEntry(t *testing.T) {
 
 	conf := runCommand("config", "me", knownAddr, originList, originMissing).stdout
 	for _, w := range []string{
-		"# signed offline\nHost nas nas.aaaaaaaaaaaa\n",
+		"# signed by the operator\nHost nas nas.aaaaaaaaaaaa\n",
 		"# enrolled with password \"office.2026\"\nHost laptop laptop.bbbbbbbbbbbb\n",
-		"# signed offline\n# not connected, last seen 3d ago\nHost gone.dddddddddddd\n",
+		"# signed by the operator\n# not connected, last seen 3d ago\nHost gone.dddddddddddd\n",
 	} {
 		if !strings.Contains(conf, w) {
 			t.Errorf("config lacks %q:\n%s", w, conf)

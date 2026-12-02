@@ -84,8 +84,8 @@ func TestEnrolledMachineIsListedApart(t *testing.T) {
 		!strings.Contains(listing, `password "e2e-pw"`) {
 		t.Errorf("the enrolled machine is not listed apart:\n%s", listing)
 	}
-	if strings.Contains(listing, "-- signed offline") {
-		t.Errorf("an enrolled machine was filed as signed offline:\n%s", listing)
+	if strings.Contains(listing, "-- signed by the operator") {
+		t.Errorf("an enrolled machine was filed as signed by the operator:\n%s", listing)
 	}
 
 	c := f.dialProxy()
@@ -103,7 +103,7 @@ func TestOfflineSignedMachineIsListedAsSuch(t *testing.T) {
 	f.startProxy()
 	f.startAgent()
 	listing := f.waitForTarget(f.canonical)
-	if !strings.Contains(listing, "-- signed offline (1)") || strings.Contains(listing, "enrolled with") {
+	if !strings.Contains(listing, "-- signed by the operator (1)") || strings.Contains(listing, "enrolled with") {
 		t.Errorf("an offline-signed machine is not listed as such:\n%s", listing)
 	}
 }

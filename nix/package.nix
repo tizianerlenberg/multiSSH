@@ -5,12 +5,19 @@
 # main.releaseVersion is left at its default. build.sh sets it only for signed
 # releases, where it orders self-updates; a Nix machine never self-updates (Nix
 # owns the binary), so there is nothing for it to order.
+#
+# main.sourceStamp is the commit, as build.sh sets it, so the proxy's listing
+# can tell a Nix build of the same source from an old one. The source given to
+# the build has no .git, so it has to be passed in; null leaves it unstamped.
 {
   lib,
   buildGoModule,
   component, # "agent" or "proxy"
   version,
+  revision ? null, # the full commit, or null when the tree is not exactly one
 }:
+
+assert revision == null || builtins.match "[0-9a-f]{40}" revision != null;
 
 buildGoModule {
   pname = "multissh-${component}";
@@ -40,7 +47,10 @@ buildGoModule {
   ldflags = [
     "-s"
     "-w"
-  ];
+  ]
+  ++ lib.optional (
+    component == "agent" && revision != null
+  ) "-X main.sourceStamp=multissh-source-revision:${revision}:";
 
   # The tests run in CI against the same sources (go test -race). Here they
   # would add minutes to every build, and the end-to-end ones need a PTY and

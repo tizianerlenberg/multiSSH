@@ -30,7 +30,12 @@ import (
 // proxy can say which. Calling it offline-signed would be exactly the
 // blending-in this exists to prevent. Re-signing it with -sign moves it.
 
+// The stored token and the certificate extension keep the name "offline". Shown
+// to people the class is named after who signed, because "signed offline" under
+// ONLINE reads as a machine that is not connected.
 const originOffline = "offline"
+
+const operatorHeading = "signed by the operator"
 
 // originClass orders the listing: the more trusted class first.
 type originClass int
@@ -111,7 +116,7 @@ func classOf(o string) originClass {
 func classHeading(c originClass) string {
 	switch c {
 	case classOffline:
-		return "signed offline"
+		return operatorHeading
 	case classPassword:
 		return "enrolled with a password"
 	}
@@ -137,7 +142,7 @@ func originNote(o string) string {
 		}
 		return "enrolled with a password"
 	case classOffline:
-		return "signed offline"
+		return operatorHeading
 	}
 	return "origin not recorded (issued before certificates recorded it)"
 }

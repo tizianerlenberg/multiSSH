@@ -19,6 +19,24 @@ mkdir -p "$OUT"
 TARGETS="linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64"
 RELEASE_VERSION=${2:-}
 
+# The commit this is built from, which the agent reports for the listing. Only
+# when the tree is exactly that commit, untracked files included (they are
+# compiled too, and so are ignored Go files, go.work and vendor/): anything else is built without a revision rather than with one
+# that does not describe it. The prefix check keeps an unpacked source archive
+# inside some other repository from taking that repository's commit.
+REVISION=
+if command -v git >/dev/null 2>&1 &&
+    prefix=$(git rev-parse --show-prefix 2>/dev/null) && [ -z "$prefix" ] &&
+    changes=$(git status --porcelain --untracked-files=all 2>/dev/null) && [ -z "$changes" ] &&
+    ignored=$(git ls-files --others --ignored --exclude-standard -- '*.go' 'go.work' 'go.work.sum' 'vendor/*' 2>/dev/null) &&
+    [ -z "$ignored" ] &&
+    head=$(git rev-parse --verify HEAD 2>/dev/null); then
+    case "$head" in
+        *[!0-9a-f]*) ;;
+        *) [ "${#head}" -ne 40 ] || REVISION=$head ;;
+    esac
+fi
+
 for target in $TARGETS; do
     os=${target%-*}
     arch=${target#*-}
@@ -33,6 +51,9 @@ for target in $TARGETS; do
     ldflags="-s -w"
     if [ -n "$RELEASE_VERSION" ]; then
         ldflags="$ldflags -X main.releaseVersion=$RELEASE_VERSION"
+    fi
+    if [ -n "$REVISION" ]; then
+        ldflags="$ldflags -X main.sourceStamp=multissh-source-revision:$REVISION:"
     fi
     if [ "$os" = windows ]; then
         ldflags="$ldflags -H windowsgui"

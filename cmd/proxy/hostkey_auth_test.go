@@ -69,7 +69,7 @@ func (f *authFixture) cert(on ssh.PublicKey, principals ...string) *ssh.Certific
 
 func (f *authFixture) auth(user string, key ssh.PublicKey) (*ssh.Permissions, error) {
 	cb := agentAuth(f.ca.PublicKey(), f.revoked, sshx.HostKeyAuthProtocol)
-	return cb(fakeMeta{user: user, version: sshx.AgentVersion("0123456789ab", "linux")}, key)
+	return cb(fakeMeta{user: user, version: sshx.AgentVersion("0123456789ab", "linux", "", "")}, key)
 }
 
 func TestAgentSignsInWithItsHostKey(t *testing.T) {
