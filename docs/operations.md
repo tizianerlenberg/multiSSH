@@ -248,8 +248,8 @@ on the workstation. It uploads the manifest, detached signature and binary
 over SSH. The SSH account needs write access to the proxy's distribution
 directory, normally `/var/lib/multissh/dist`. Set `MULTISSH_RELEASE_DIST`
 if the proxy uses another path. If only the proxy's own account can write it,
-set `MULTISSH_RELEASE_SUDO_USER=multissh` to upload through passwordless
-`sudo -u multissh` instead. Publish to each proxy that should offer the
+set `MULTISSH_RELEASE_SUDO_USER=multissh` to upload as that account through
+passwordless sudo and `runuser` instead (the proxy host is Linux). Publish to each proxy that should offer the
 release. The proxy serves the files immediately without reload. It retains
 digest-addressed artifacts so agents already downloading can finish.
 
