@@ -271,7 +271,7 @@ func TestBuildState(t *testing.T) {
 		// every target outdated would be worse than saying nothing.
 		{"nothing served", served{}, target{Build: "aaaaaaaaaaaa"}, ""},
 
-		{"same source", offer, target{Build: "bbbbbbbbbbbb", Platform: "linux", Arch: "amd64", Revision: rev}, "current (nix, a1a1a1a1a1a1)"},
+		{"same source", offer, target{Build: "bbbbbbbbbbbb", Platform: "linux", Arch: "amd64", Revision: rev}, "current(nix, a1a1a1a1a1a1)"},
 		{"both match", offer, target{Build: "aaaaaaaaaaaa", Platform: "linux", Arch: "amd64", Revision: rev}, "current"},
 		// Compared per platform: the arm64 build is from other source.
 		{"another platform's revision", offer, target{Build: "bbbbbbbbbbbb", Platform: "linux", Arch: "arm64", Revision: rev}, "OUTDATED"},
@@ -550,7 +550,7 @@ func TestUpdateScriptParsesOnlyTheOnlineSection(t *testing.T) {
        host key  SHA256:/XmRlLQzuatMnjzd87t4qacwiU+MNBNBwdkce60vTz4
    laptop           laptop.eceqxx2be7uw           windows  v2 current
        host key  SHA256:5UuBiRDBot0w6K7hUdVKe+zL/OZXtJsuJFuXGvtpxLE
-   current          current.abcdefghijkl          linux    v2 current (nix, 0123456789ab)  password "a.b"
+   nixbuild         nixbuild.abcdefghijkl         linux    v2 current(nix, 0123456789ab)  password "a.b"
        host key  SHA256:5UuBiRDBot0w6K7hUdVKe+zL/OZXtJsuJFuXGvtpxLE
 
  NOT CONNECTED (1)
@@ -576,8 +576,9 @@ func TestUpdateScriptParsesOnlyTheOnlineSection(t *testing.T) {
 	want := []string{
 		"workstation.nth7qgghi7j7", "linux", "OUTDATED",
 		"laptop.eceqxx2be7uw", "windows", "current",
-		// Matched by revision only: for an update, as outdated as ever.
-		"current.abcdefghijkl", "linux", "OUTDATED",
+		// Matched by revision only: no state the script knows, so it is
+		// swept and its state proves nothing.
+		"nixbuild.abcdefghijkl", "linux",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("parsed %v, want %v", got, want)

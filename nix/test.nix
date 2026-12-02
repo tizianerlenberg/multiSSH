@@ -13,7 +13,7 @@ let
 
   # A clean checkout is stamped with its commit; any other must not match.
   expectedState =
-    if self ? rev then "current (nix, ${builtins.substring 0 12 self.rev})" else "OUTDATED";
+    if self ? rev then "current(nix, ${builtins.substring 0 12 self.rev})" else "OUTDATED";
 
   proxyPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.proxy;
 

@@ -132,12 +132,7 @@ targets() {
             name = ""; state = ""; platform = ""
             for (i = 1; i <= NF; i++) {
                 if ($i ~ /^[a-z0-9][a-z0-9-]*\.[a-z2-7]+$/) name = $i
-                else if ($i == "OUTDATED") state = $i
-                # A bare "current" is a hash the proxy serves. "current (nix,
-                # <rev>)" is another binary that says it was built from the same
-                # source: only its own word, so it neither excuses a target from
-                # the sweep nor proves that an update took.
-                else if ($i == "current") state = ($(i+1) ~ /^[(]/) ? "OUTDATED" : $i
+                else if ($i == "OUTDATED" || $i == "current") state = $i
                 else if ($i ~ /^(linux|windows|darwin|freebsd|openbsd)$/) platform = $i
             }
             if (name != "") print name, (platform == "" ? "unknown" : platform), state

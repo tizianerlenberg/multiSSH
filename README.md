@@ -289,7 +289,7 @@ derived from it — and the handle [`-revoke`](docs/security.md#revoking-a-machi
 takes. One key per machine; [why one is enough](docs/design-notes.md#one-key-per-machine).
 
 `v2` is the agent's protocol version, and `current`/`OUTDATED` says whether the
-machine runs a binary this proxy still serves. `current (nix, <rev>)` is another
+machine runs a binary this proxy still serves. `current(nix, <rev>)` is another
 binary that says it was built from the same source, as a Nix build does — see
 [updating agents](docs/operations.md#updating-agents).
 

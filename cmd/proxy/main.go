@@ -1397,9 +1397,10 @@ const (
 // words of its own: that is a Nix build, whose hash can never match. The
 // revision is compared with the one of the proxy's build for that very
 // platform, since dist may hold builds of different ages. It is only the
-// agent's word, so this is display, and deploy/update-agents.sh goes on
-// treating such a target as outdated: it reads "current (" as a hash that does
-// not match.
+// agent's word, so this is display only. Written without a space, so that
+// deploy/update-agents.sh, this version's and every older one, does not read
+// the word "current" in it: such a target is swept like any other whose hash
+// does not match, and its state is no proof that an update worked.
 func (s served) state(t target) string {
 	switch {
 	case len(s.builds) == 0 || t.Build == "":
@@ -1407,7 +1408,7 @@ func (s served) state(t target) string {
 	case s.builds[t.Build]:
 		return stateCurrent
 	case t.Revision != "" && s.revisions[t.Platform+"-"+t.Arch] == t.Revision:
-		return stateCurrent + " (nix, " + t.Revision[:min(len(t.Revision), revisionShown)] + ")"
+		return stateCurrent + "(nix, " + t.Revision[:min(len(t.Revision), revisionShown)] + ")"
 	default:
 		return stateOutdated
 	}

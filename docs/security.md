@@ -200,7 +200,7 @@ this tool exists for. Stale entries show as `not seen in over …` and go with
 ### The source revision
 
 An agent reports the commit it was built from, so the listing can show an agent
-built by Nix from the proxy's own source as `current (nix, <rev>)` rather than
+built by Nix from the proxy's own source as `current(nix, <rev>)` rather than
 `OUTDATED`. The revision is **self-reported and display only**. Nothing attests
 it, and nothing is decided by it: not whether an agent may register, not its
 name or trust class, not the protocol floor, not a self-update or a rollback,

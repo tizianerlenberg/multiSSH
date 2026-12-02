@@ -152,7 +152,7 @@ func TestRevisionReachesTheListing(t *testing.T) {
 		outdated                 int
 	}{
 		{"same binary", stamped, stamped, "current", 0},
-		{"same source", stamped, stamped + "+", "current (nix, 0123456789ab)", 0},
+		{"same source", stamped, stamped + "+", "current(nix, 0123456789ab)", 0},
 		{"unstamped dist", stamped, unstamped, "OUTDATED", 1},
 		{"unstamped agent", unstamped, stamped, "OUTDATED", 1},
 	} {

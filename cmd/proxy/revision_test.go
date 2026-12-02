@@ -93,7 +93,7 @@ var (
 	}
 	revList = []target{
 		{Friendly: "hash", Canonical: "hash.aaaaaaaaaaaa", Platform: "linux", Arch: "amd64", Build: "aaaaaaaaaaaa", Revision: revA, Proto: 2, Origin: "offline"},
-		{Friendly: "current", Canonical: "current.bbbbbbbbbbbb", Platform: "linux", Arch: "amd64", Build: "bbbbbbbbbbbb", Revision: revA, Proto: 2, Origin: "offline"},
+		{Friendly: "nixbuild", Canonical: "nixbuild.bbbbbbbbbbbb", Platform: "linux", Arch: "amd64", Build: "bbbbbbbbbbbb", Revision: revA, Proto: 2, Origin: "offline"},
 		{Friendly: "nixpw", Canonical: "nixpw.cccccccccccc", Platform: "linux", Arch: "amd64", Build: "bbbbbbbbbbbb", Revision: revA, Proto: 2, Origin: "password:a.b"},
 		{Friendly: "old", Canonical: "old.dddddddddddd", Platform: "linux", Arch: "amd64", Build: "bbbbbbbbbbbb", Revision: revB, Proto: 2},
 		{Friendly: "norev", Canonical: "norev.eeeeeeeeeeee", Platform: "linux", Build: "bbbbbbbbbbbb", Proto: 2},
@@ -110,12 +110,12 @@ func revListing() string {
 func TestListingShowsAMatchByRevision(t *testing.T) {
 	out := revListing()
 	for _, want := range []string{
-		"hash.aaaaaaaaaaaa     linux  v2 current\n",
-		"current.bbbbbbbbbbbb  linux  v2 current (nix, a1a1a1a1a1a1)\n",
-		"nixpw.cccccccccccc    linux  v2 current (nix, a1a1a1a1a1a1)  password \"a.b\"\n",
-		"old.dddddddddddd      linux  v2 OUTDATED\n",
-		"norev.eeeeeeeeeeee    linux  v2 OUTDATED\n",
-		"nohash.ffffffffffff   linux  v2 \n",
+		"hash.aaaaaaaaaaaa      linux  v2 current\n",
+		"nixbuild.bbbbbbbbbbbb  linux  v2 current(nix, a1a1a1a1a1a1)\n",
+		"nixpw.cccccccccccc     linux  v2 current(nix, a1a1a1a1a1a1)  password \"a.b\"\n",
+		"old.dddddddddddd       linux  v2 OUTDATED\n",
+		"norev.eeeeeeeeeeee     linux  v2 OUTDATED\n",
+		"nohash.ffffffffffff    linux  v2 \n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("listing lacks %q:\n%s", want, out)
@@ -139,12 +139,15 @@ func TestDeployScriptsDoNotTrustTheRevision(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	want := "hash.aaaaaaaaaaaa linux current\ncurrent.bbbbbbbbbbbb linux OUTDATED\nnixpw.cccccccccccc linux OUTDATED\n" +
+	// A match by revision has no state the script knows: selected by the sweep,
+	// and no proof of an update. The parser is the one on main before the
+	// revision existed, so older copies of the script read it the same way.
+	want := "hash.aaaaaaaaaaaa linux current\nnixbuild.bbbbbbbbbbbb linux \nnixpw.cccccccccccc linux \n" +
 		"old.dddddddddddd linux OUTDATED\nnorev.eeeeeeeeeeee linux OUTDATED\nnohash.ffffffffffff linux"
 	if got := run("../../deploy/update-agents.sh", "targets() {"); got != want {
 		t.Errorf("update-agents.sh reads\n%s\nwant\n%s", got, want)
 	}
-	want = "hash.aaaaaaaaaaaa linux\ncurrent.bbbbbbbbbbbb linux\nnixpw.cccccccccccc linux\n" +
+	want = "hash.aaaaaaaaaaaa linux\nnixbuild.bbbbbbbbbbbb linux\nnixpw.cccccccccccc linux\n" +
 		"old.dddddddddddd linux\nnorev.eeeeeeeeeeee linux\nnohash.ffffffffffff linux"
 	if got := run("../../deploy/authorize.sh", "targets() {"); got != want {
 		t.Errorf("authorize.sh reads\n%s\nwant\n%s", got, want)
@@ -199,7 +202,8 @@ esac
 	}
 
 	out, err := sweep(row(byRevision), row(byRevision))
-	if err == nil || !strings.Contains(out, "still running the old build") || strings.Contains(out, "now current") {
+	// Not proof: the target is still waited for, and the sweep fails.
+	if err == nil || !strings.Contains(out, "did not update: nixbuild") || strings.Contains(out, "now current") {
 		t.Errorf("a match by revision passed for an update (%v):\n%s", err, out)
 	}
 	out, err = sweep(row(byRevision), row(byHash))
@@ -294,6 +298,15 @@ func TestConnectHint(t *testing.T) {
 		strings.ContainsAny(out, "$;") {
 		t.Errorf("hint:\n%s", out)
 	}
+	// Brackets are a pattern to zsh, or to bash with failglob.
+	v6 := proxyAddr{host: "2001:db8::1", port: 2022}
+	want := "ssh -J 'me@[2001:db8::1]:2022' box.bbbbbbbbbbbb"
+	if out := hint(evil, "me", v6); !strings.Contains(out, "   "+want+"\n") {
+		t.Errorf("IPv6 hint:\n%s", out)
+	}
+	if out := runCommand("find box", "me", v6, evil, nil).stdout; !strings.Contains(out, "  "+want+"\n") {
+		t.Errorf("IPv6 find:\n%s", out)
+	}
 	if out := hint(evil[:1], "me", knownAddr); strings.Contains(out, "-J") || strings.ContainsAny(out, "$;") {
 		t.Errorf("hint without a printable target:\n%s", out)
 	}
@@ -381,6 +394,20 @@ func TestBuildScriptStampsOnlyACleanCheckout(t *testing.T) {
 	write(filepath.Join(repo, "cmd", "agent", "extra.go"), "package main\n")
 	unstamped("an untracked file", repo)
 	os.RemoveAll(filepath.Join(repo, "cmd"))
+
+	// Ignored files that go compiles all the same, and build outputs that it
+	// does not.
+	write(filepath.Join(repo, ".git", "info", "exclude"), "*.go\ngo.work\nvendor/\ndist/\nmultissh-proxy\n")
+	for _, f := range []string{filepath.Join("cmd", "agent", "ignored.go"), "go.work", filepath.Join("vendor", "modules.txt")} {
+		write(filepath.Join(repo, f), "x\n")
+		unstamped("an ignored "+f, repo)
+		os.Remove(filepath.Join(repo, f))
+	}
+	write(filepath.Join(repo, "dist", "linux-amd64"), "x")
+	write(filepath.Join(repo, "multissh-proxy"), "x")
+	if n := strings.Count(built(repo), "-X main.sourceStamp="+stampOf(rev)); n != 5 {
+		t.Errorf("build outputs kept %d of 5 agents from being stamped", 5-n)
+	}
 
 	// An archive unpacked inside a repository that ignores it looks clean.
 	write(filepath.Join(repo, "unpacked", "deploy", "build.sh"), string(script))

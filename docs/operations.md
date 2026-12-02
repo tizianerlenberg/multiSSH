@@ -286,7 +286,7 @@ finishes.
 
 An agent whose hash does not match, but which reports being built from the same
 commit as the proxy's own `dist` build for its platform, is shown as
-`current (nix, <rev>)` and is not counted as outdated by `/healthz`. That is
+`current(nix, <rev>)` and is not counted as outdated by `/healthz`. That is
 what a [Nix build](#nixos) looks like: same source, another toolchain, another
 binary. `nix` is the usual reason and not a finding; any other build of that
 commit shows the same. `deploy/build.sh` stamps the commit into every agent,
@@ -297,10 +297,10 @@ with out of the files in `dist`, one per platform, when it starts and on
 
 The commit is the agent's own word and for display only
 ([security](security.md#the-source-revision)). The sweep goes by the hash: it
-selects a target shown as `current (nix, <rev>)` like an `OUTDATED` one, and
-does not take that state as proof that an update worked. Use the
-`update-agents.sh` of this version or newer against a proxy that shows it: an
-older copy reads the word `current` and skips such a target.
+selects a target shown as `current(nix, <rev>)` like an `OUTDATED` one, and
+does not take that state as proof that an update worked. That holds for older
+copies of the script too: none of them reads `current(nix, <rev>)` as
+`current`.
 
 ## NixOS
 
@@ -416,7 +416,7 @@ What differs from an installed agent:
   runs the switch in a unit of its own, so a rebuild started over the agent
   still completes. Background jobs survive the restart (`KillMode=process`,
   as for sshd).
-- `ssh proxy` marks a Nix-built agent `current (nix, <rev>)` when it was built
+- `ssh proxy` marks a Nix-built agent `current(nix, <rev>)` when it was built
   from the same commit as the proxy's `dist` build for that platform, and
   `OUTDATED` otherwise, if the proxy serves agent builds at all. The hash cannot
   say it: a Nix build is never byte-identical to the one in `dist`. For this the
@@ -573,7 +573,7 @@ months ago, discovered during the emergency it was meant to cover.
 ```
 
 `outdated` counts what the listing shows as `OUTDATED`, so a machine shown as
-`current (nix, <rev>)` is not in it.
+`current(nix, <rev>)` is not in it.
 
 It is **unauthenticated and deliberately anonymous** — counts only, no names and
 no fingerprints. It shares a public hostname with the installer, and which

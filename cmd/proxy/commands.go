@@ -135,8 +135,16 @@ func (a proxyAddr) sshCommand(user string) string {
 }
 
 // connectCommand is what to type to reach a target, for find and the listing.
+// An IPv6 address is in brackets, which zsh, and bash with failglob, take for
+// a pattern, so then the argument is quoted. The rest never needs it: the
+// user, host and name have been checked against patterns without such
+// characters.
 func connectCommand(user string, addr proxyAddr, e entry) string {
-	return "ssh -J " + addr.jumpSpec(user) + " " + e.connectName()
+	jump := addr.jumpSpec(user)
+	if strings.Contains(jump, "[") {
+		jump = "'" + jump + "'"
+	}
+	return "ssh -J " + jump + " " + e.connectName()
 }
 
 func safeUser(u string) bool { return userRe.MatchString(u) }
