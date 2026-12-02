@@ -641,6 +641,8 @@ if ($Uninstall) {
     if ($running.Count -gt 0) {
         Write-Host "stopping $($running.Count) running agent process(es)"
         $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        # Its image stays locked until the process is really gone.
+        $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
     }
     Remove-Item -Recurse -Force $InstallDir -ErrorAction SilentlyContinue
     exit 0
