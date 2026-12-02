@@ -19,7 +19,10 @@ import (
 
 var (
 	checkUpdate = flag.Bool("check-update", false, "request a signed update check from the running Windows agent")
-	windowsTask = flag.Bool("windows-task", false, "let the installed Windows scheduled task restart the agent after an update")
+	// Installed tasks still pass this flag. A task keeps supervising after an
+	// update like a direct run, because Task Scheduler does not restart a task
+	// whose process exits (its restart settings only cover failed launches).
+	_ = flag.Bool("windows-task", false, "accepted for compatibility; has no effect")
 )
 
 var restartForUpdate = errors.New("restarting through Windows recovery actions to load the installed release")
@@ -81,12 +84,13 @@ func runUpdateSupervisor(enabled, showKeys bool, channel, authKeys, wsHost strin
 		os.Exit(0)
 	}
 
-	u.restartOnUpdate = *windowsTask
+	// A scheduled task or direct run keeps this supervisor, mapped from .prev
+	// after an update, and runs the new worker under it. The supervisor itself
+	// loads the new image at the next logon or start.
 	err = superviseUpdates(ctx, u)
 	if ctx.Err() != nil {
 		os.Exit(0)
 	}
-	// A nonzero exit invokes the task's configured restart-on-failure.
 	return nil, err
 }
 
@@ -136,5 +140,16 @@ func commitRelease(exe, staged string, known os.FileInfo) error {
 	if err := replaceWindowsRelease(exe, staged, previous, os.Rename); err != nil {
 		return err
 	}
+	removeParkedImages(filepath.Dir(exe))
 	return nil
+}
+
+// removeParkedImages deletes older backups that replaceWindowsRelease could
+// not remove because a long-running supervisor still had them mapped. The
+// caller holds the update lock; images still mapped stay in place.
+func removeParkedImages(dir string) {
+	parked, _ := filepath.Glob(filepath.Join(dir, ".multissh-release-*.exe.prev"))
+	for _, path := range parked {
+		os.Remove(path)
+	}
 }

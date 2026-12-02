@@ -101,3 +101,81 @@ func TestWindowsReleaseTrial(t *testing.T) {
 		})
 	}
 }
+
+// A scheduled task keeps its supervisor across updates, so the supervisor
+// stays mapped from an old image while later updates rotate the backups.
+func TestWindowsReleaseRepeatedUpdates(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "agent.exe")
+	if err := os.WriteFile(exe, data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-test.run=^TestWindowsReleaseWorkerProcess$"}
+	t.Setenv(testRegistration, "1")
+	supervisor, err := startUpdateWorker(exe, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer supervisor.stop()
+	select {
+	case <-supervisor.events:
+	case <-time.After(10 * time.Second):
+		t.Fatal("supervisor process did not start")
+	}
+	worker, err := startUpdateWorker(exe, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { worker.stop() }()
+
+	parked := func() []string {
+		matches, err := filepath.Glob(filepath.Join(dir, ".multissh-release-*.exe.prev"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return matches
+	}
+	u := updater{exe: exe, args: args}
+	for i := range 4 {
+		f, err := os.CreateTemp(dir, ".multissh-release-*.exe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		stagedImage, err := updateImage(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 3 {
+			// The task ends at logoff; the next logon starts a new supervisor.
+			supervisor.stop()
+		}
+		next, err := u.trial(t.Context(), worker, f.Name(), 10*time.Second)
+		if err != nil || next == nil {
+			t.Fatalf("update %d: %v, %v", i+1, next, err)
+		}
+		worker = next
+		current, err := updateImage(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(current, stagedImage) {
+			t.Fatalf("update %d was not installed", i+1)
+		}
+		// Only the image the supervisor still runs from may be left over.
+		if got := parked(); len(got) > 1 || i == 3 && len(got) != 0 {
+			t.Fatalf("update %d left parked images: %v", i+1, got)
+		}
+	}
+}

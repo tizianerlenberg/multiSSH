@@ -183,9 +183,15 @@ function Stop-Agent {
 # binary is renamed aside, after which nothing can be matched to it.
 function Find-AgentProcesses($binary) {
     # An update renames the running image, and the process may then be reported
-    # under either name.
-    Get-Process -Name 'multissh-agent*' -ErrorAction SilentlyContinue | Where-Object {
-        try { $_.Path -and ($_.Path -eq $binary -or $_.Path.StartsWith("$binary.", [StringComparison]::OrdinalIgnoreCase)) }
+    # under either name. A task's supervisor outlives updates, and its image is
+    # later parked beside the binary under the staged candidate's name.
+    $parked = Join-Path (Split-Path -Parent $binary) '.multissh-release-'
+    Get-Process -Name 'multissh-agent*', '.multissh-release-*' -ErrorAction SilentlyContinue | Where-Object {
+        try {
+            $_.Path -and ($_.Path -eq $binary -or
+                $_.Path.StartsWith("$binary.", [StringComparison]::OrdinalIgnoreCase) -or
+                ($_.Path.StartsWith($parked, [StringComparison]::OrdinalIgnoreCase) -and $_.Path.EndsWith('.exe.prev', [StringComparison]::OrdinalIgnoreCase)))
+        }
         catch { $false }
     }
 }
@@ -411,6 +417,9 @@ function Download-Binary {
     # expected and ignored: one of them is probably still running.
     Get-ChildItem -Path $InstallDir -Filter 'multissh-agent.exe.prev.*' -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue }
+    # Backups a task's supervisor still had mapped during an update.
+    Get-ChildItem -Path $InstallDir -Filter '.multissh-release-*.exe.prev' -Force -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue }
 
     # Strip the Mark of the Web. Invoke-WebRequest tags what it downloads as
     # having come from the internet, and that tag is what pushes SmartScreen
@@ -627,6 +636,9 @@ if ($Uninstall) {
     }
     Remove-Item -Force "$($m.binary).prev", "$($m.binary).new" -ErrorAction SilentlyContinue
     Get-ChildItem -Path $InstallDir -Filter 'multissh-agent.exe.prev.*' -ErrorAction SilentlyContinue |
+        ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue }
+    # Backups a task's supervisor still had mapped during an update.
+    Get-ChildItem -Path $InstallDir -Filter '.multissh-release-*.exe.prev' -Force -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue }
     if ($untrusted) {
         Write-Host "removed, except for ${untrusted}"

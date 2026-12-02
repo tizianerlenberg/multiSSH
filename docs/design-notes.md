@@ -45,9 +45,27 @@ the candidate's first successful registration. A failed start, timeout or
 interrupted trial therefore leaves the previous binary ready to start. On
 success, the supervisor saves the outgoing binary as `.prev` and renames the
 candidate into place. On Linux and macOS it re-executes the service process
-in place. On Windows it moves the running image out of the way first, then
-uses the installed service or task's restart-on-failure action to reload the
-supervisor.
+in place. On Windows it moves the running image out of the way first. The
+service then exits and its restart-on-failure action reloads the supervisor. A
+scheduled task cannot do this: Task Scheduler's restart settings only cover a
+task that fails to launch, not one whose process exits (issue #35). The task's
+supervisor therefore keeps running from the old image, as a direct run does,
+and only the worker runs the new release until the next logon or until
+`manage.ps1 -StartOnly` restarts it. Backups that this supervisor still maps
+cannot be deleted; an update after it has ended removes them, and so does
+uninstalling.
+
+Two consequences. First, the supervisor that is already running decides what
+happens after an update, so user agents from before #35 still exit and stay
+down until the next logon the first time they update. Before publishing the
+first release with the fix, re-run the installer on them with `-Reenroll`,
+which installs the proxy's current binary and restarts the agent on it. Second, a user who never
+logs off keeps an old supervisor indefinitely while its workers move ahead.
+Changes to the supervisor-worker protocol (the `MULTISSH_RELEASE_WORKER`
+variable, registration lines on stdout, lifetime on stdin) must therefore stay
+compatible with older supervisors, or every update on such a machine is rolled
+back. A worker that exits on its own still ends the task, which then also
+stays down until the next logon.
 
 The proxy answers the existing SSH keepalive after inserting the agent into
 its registry. The agent uses the reply to confirm registration. Releases ride
