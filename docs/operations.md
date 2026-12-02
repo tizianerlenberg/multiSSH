@@ -264,7 +264,10 @@ candidate registers. On Windows, the supervisor renames the running image to
 system service then restarts through its recovery action. A user task keeps its
 supervisor running from the old image with the new worker under it, because
 Task Scheduler does not restart a task whose process exits; the supervisor
-itself loads the new image at the next logon.
+itself loads the new image at the next logon. User agents installed before
+this change still exit after their first update and stay down until the
+next logon; re-run the installer on them with `-Reenroll` before publishing
+the first release with the fix (see design-notes.md).
 If power is lost between those two renames and the installed path is missing,
 restore the `.prev` image to `multissh-agent.exe` and start the service or task.
 
