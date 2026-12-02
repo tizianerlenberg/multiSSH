@@ -546,13 +546,26 @@ func TestWindowsReenrolService(t *testing.T) {
 }
 
 func TestWindowsReenrolMigratesOldTask(t *testing.T) {
-	for _, mode := range []string{"scheduled", "detached"} {
+	for _, mode := range []string{"scheduled", "detached", "unrestartable"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newWinHarness(t, "system")
 			h.freshInstall()
 			old := h.becomeOldTask()
 
 			h.publish("migrated")
+			if mode == "unrestartable" {
+				// The new service is not running, so nothing is ended. The old
+				// task must be gone all the same, or the next boot starts two.
+				h.denyScheduling(true)
+				h.mustRefuse("could not be restarted and was left alone", "-Reenroll", "-Name", "fixture", "-Password", "fixture")
+				if h.hasTask(h.taskName) {
+					t.Error("the old task is still registered beside the service")
+				}
+				if !strings.Contains(h.serviceArgs(), h.proxies) {
+					t.Errorf("service command line is %s", h.serviceArgs())
+				}
+				return
+			}
 			if mode == "detached" {
 				h.denyScheduling(false)
 			}

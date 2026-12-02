@@ -224,7 +224,7 @@ function Set-AgentDefinition($argline) {
             $r = Invoke-CimMethod -InputObject $service -MethodName Change `
                 -Arguments @{ PathName = $bin; StartMode = 'Automatic' }
             if ($r.ReturnValue -ne 0) {
-                Die "could not update the $ServiceName service (code $($r.ReturnValue)); the running agent was left alone"
+                Die "could not update the $ServiceName service (code $($r.ReturnValue)). The binary and the files in $StateDir are new, the service still starts the agent with the old arguments, and the running agent was left alone. Run the installer with -Reenroll again."
             }
         } else {
             New-Service -Name $ServiceName -BinaryPathName $bin `
@@ -233,6 +233,10 @@ function Set-AgentDefinition($argline) {
         }
         # Restart on failure, forever. New-Service cannot express this.
         & sc.exe failure $ServiceName reset= 0 actions= restart/5000/restart/5000/restart/30000 | Out-Null
+        # A system agent from before the service ran as a task. Left there, the
+        # next boot starts two agents. This removes the definition only; what it
+        # started runs on until the restart.
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
         return
     }
 
@@ -337,7 +341,9 @@ function Try-DetachedRestart {
 
 # The service or task has to be up to date before this is called.
 function Restart-Agent($argline, $running) {
-    if ((Try-ScheduleRestart) -or (Try-DetachedRestart)) {
+    # Both run the saved manage.ps1. A run that could not save it has no way of
+    # knowing that what is there is any good.
+    if ($script:ManageSaved -ne $false -and ((Try-ScheduleRestart) -or (Try-DetachedRestart))) {
         Write-Host "the agent will restart in a few seconds"
         return
     }
@@ -611,6 +617,10 @@ if ($Uninstall) {
 
     Remove-AgentTask
     Unregister-ScheduledTask -TaskName $RestartTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    # Older installers gave a user's restart task the same name as SYSTEM's.
+    if ($Scope -eq 'user' -and (Get-ScheduledTask -TaskName 'multiSSH agent restart' -ErrorAction SilentlyContinue).Principal.UserId -eq $env:USERNAME) {
+        Unregister-ScheduledTask -TaskName 'multiSSH agent restart' -Confirm:$false -ErrorAction SilentlyContinue
+    }
     if ($m.state) { Remove-Item -Recurse -Force $m.state -ErrorAction SilentlyContinue }
     if (Test-Path $m.binary) {
         Move-Item -Force $m.binary "$($m.binary).removing" -ErrorAction SilentlyContinue
@@ -874,7 +884,10 @@ if ($NoTcpForwarding) {
 } | ConvertTo-Json | Set-Content $Manifest
 
 # Keep a copy so update and uninstall work when the proxy is gone.
-try { Invoke-WebRequest -Uri "$BaseUrl/install.ps1" -OutFile (Join-Path $StateDir 'manage.ps1') -UseBasicParsing } catch {}
+# The restart runs it too, so a failure here is remembered.
+$script:ManageSaved = $true
+try { Invoke-WebRequest -Uri "$BaseUrl/install.ps1" -OutFile (Join-Path $StateDir 'manage.ps1') -UseBasicParsing }
+catch { $script:ManageSaved = $false }
 
 if ($running.Count -gt 0) {
     # Through the agent's own session the restart ends this script, so it comes
