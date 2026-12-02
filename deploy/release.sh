@@ -96,10 +96,12 @@ for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64;
     mv -f "$from/manifest.json" "$to/"
 done'
 # The account that owns the distribution directory, when the SSH login cannot
-# write it: the upload then runs through passwordless sudo as that user.
+# write it: the upload then runs as that user through passwordless sudo to
+# root and runuser. A typical sudoers grants root only, not "sudo -u", and the
+# proxy's service account has no login shell, so "su" alone would refuse.
 as_user=${MULTISSH_RELEASE_SUDO_USER:-}
 case "$as_user" in *[!a-z0-9_-]*) die "unsupported character in the sudo user" ;; esac
 sudo=
-[ -z "$as_user" ] || sudo="sudo -n -u $as_user "
+[ -z "$as_user" ] || sudo="sudo -n runuser -u $as_user -- "
 ssh -T "$host" "${sudo}sh -c '$publish' sh $dist $channel" < "$work/releases.tar"
 echo "published $channel version $version"
