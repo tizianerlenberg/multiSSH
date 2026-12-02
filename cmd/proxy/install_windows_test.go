@@ -139,7 +139,7 @@ func TestWindowsInstallerRollback(t *testing.T) {
 		t.Fatal("installer scope section missing")
 	}
 	// Exercise the rendered rollback, filesystem and process lookup. Simulate
-	// a denied restart task to exercise the supervisor fallback without
+	// a denied restart task and a detached restart that does nothing, without
 	// registering a task or service on the runner.
 	script := functions + `
 function Try-ScheduleRestart {
@@ -150,6 +150,7 @@ function Try-ScheduleRestart {
     Write-Host 'fixture denied scheduling'
     return $false
 }
+function Try-DetachedRestart { Write-Host 'fixture detached restart'; return $true }
 function Start-Agent($argline) { Die 'fallback lost the running process' }
 if ($env:MULTISSH_TEST_ROLLBACK_FAIL -eq '1') {
     # Leave no staged copy so the promotion fails after parking the image.
@@ -175,10 +176,9 @@ if ($env:MULTISSH_TEST_ROLLBACK_FAIL -eq '1') {
 	if err := agent.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		agent.Process.Kill()
-		agent.Wait()
-	}()
+	exited := make(chan error, 1)
+	go func() { exited <- agent.Wait() }()
+	defer agent.Process.Kill()
 	if ready, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || strings.TrimSpace(ready) != "ready" {
 		t.Fatalf("running image did not start: %q, %v", ready, err)
 	}
@@ -209,11 +209,14 @@ if ($env:MULTISSH_TEST_ROLLBACK_FAIL -eq '1') {
 	assertFile(manifest, originalManifest)
 
 	if out, err := run(false); err != nil || !strings.Contains(out, "fixture denied scheduling") ||
-		!strings.Contains(out, "rolled back to the previous binary") {
+		!strings.Contains(out, "fixture detached restart") || !strings.Contains(out, "rolled back to the previous binary") {
 		t.Fatalf("rollback failed: %v\n%s", err, out)
 	}
-	if err := agent.Wait(); err == nil || ctx.Err() != nil {
-		t.Fatalf("fallback did not terminate the running image: %v, %v", err, ctx.Err())
+	// The detached restart ends it, not the rollback.
+	select {
+	case err := <-exited:
+		t.Fatalf("the rollback ended the running image itself: %v", err)
+	case <-time.After(time.Second):
 	}
 	assertFile(binary, previous)
 	assertFile(binary+".prev", previous)

@@ -97,21 +97,40 @@ function Test-Admin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Assert-SystemStateItem($item) {
+# Get-StateProblem says why a file or directory of the system state cannot be
+# trusted, or returns nothing.
+function Get-StateProblem($item) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        Die "refusing linked system state: $($item.FullName)"
+        return "linked system state: $($item.FullName)"
     }
     $acl = Get-Acl -LiteralPath $item.FullName
     $sid = [Security.Principal.SecurityIdentifier]
     $trusted = @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
     if ($acl.GetOwner($sid).Value -notin $trusted) {
-        Die "refusing system state with an untrusted owner: $($item.FullName)"
+        return "system state with an untrusted owner: $($item.FullName)"
     }
     foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
         if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted) {
-            Die "refusing system state with an untrusted ACL: $($item.FullName)"
+            return "system state with an untrusted ACL: $($item.FullName)"
         }
     }
+}
+
+# Agents installed before protocol v2 have state that inherited the access
+# rights of ProgramData. Tightening them now would not take back a key that has
+# been read, so the only way out is a new key.
+function Assert-SystemStateItem($item) {
+    $problem = Get-StateProblem $item
+    if (-not $problem) { return }
+    Die @"
+refusing $problem
+
+Local users had access to the state of this agent; installers from before this
+check could leave it that way. Treat its host key as exposed. Uninstall, delete
+$SystemStateDir, install afresh (with a new key and a new name) and revoke the
+old host key on the proxy. Download the installer again for that; do not run
+anything from $SystemStateDir, manage.ps1 included.
+"@
 }
 
 function Get-Manifest {
@@ -163,8 +182,12 @@ function Stop-Agent {
 # uninstalling one must not take down the other. Must be called before the
 # binary is renamed aside, after which nothing can be matched to it.
 function Find-AgentProcesses($binary) {
-    Get-Process -Name 'multissh-agent' -ErrorAction SilentlyContinue |
-        Where-Object { try { $_.Path -eq $binary } catch { $false } }
+    # An update renames the running image, and the process may then be reported
+    # under either name.
+    Get-Process -Name 'multissh-agent*' -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -and ($_.Path -eq $binary -or $_.Path.StartsWith("$binary.", [StringComparison]::OrdinalIgnoreCase)) }
+        catch { $false }
+    }
 }
 
 function Remove-AgentTask {
@@ -185,14 +208,24 @@ function Remove-AgentTask {
 # enrolled. It also cannot express restart-on-failure, and leaves the default
 # three-day execution time limit in place, which would have killed the agent
 # after three days with nothing to say why.
-function Start-Agent($argline) {
+#
+# Set-AgentDefinition writes the service or task and leaves a running agent
+# alone, so that the next start is the new binary with the new arguments.
+function Set-AgentDefinition($argline) {
     if ($Scope -eq 'system') {
         # A service, started at boot as LocalSystem, restarted by the service
         # manager if it ever dies. The registry holds the command line, so
         # none of schtasks' 261-character limit applies here either.
         $bin = "`"$Binary`" $argline"
         if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-            & sc.exe config $ServiceName binPath= "$bin" start= auto | Out-Null
+            # Not sc.exe config: Windows PowerShell does not escape the quotes
+            # in an argument to a native command, so the change was refused.
+            $service = Get-CimInstance Win32_Service -Filter "Name = '$ServiceName'"
+            $r = Invoke-CimMethod -InputObject $service -MethodName Change `
+                -Arguments @{ PathName = $bin; StartMode = 'Automatic' }
+            if ($r.ReturnValue -ne 0) {
+                Die "could not update the $ServiceName service (code $($r.ReturnValue)); the running agent was left alone"
+            }
         } else {
             New-Service -Name $ServiceName -BinaryPathName $bin `
                 -DisplayName 'multiSSH agent' -StartupType Automatic `
@@ -200,7 +233,6 @@ function Start-Agent($argline) {
         }
         # Restart on failure, forever. New-Service cannot express this.
         & sc.exe failure $ServiceName reset= 0 actions= restart/5000/restart/5000/restart/30000 | Out-Null
-        Start-Service -Name $ServiceName
         return
     }
 
@@ -225,7 +257,12 @@ function Start-Agent($argline) {
 
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
         -Principal $principal -Settings $settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $TaskName
+}
+
+function Start-Agent($argline) {
+    Set-AgentDefinition $argline
+    if ($Scope -eq 'system') { Start-Service -Name $ServiceName }
+    else { Start-ScheduledTask -TaskName $TaskName }
 }
 
 # Restarting the agent cannot be done from here, and that has taken three
@@ -241,21 +278,29 @@ function Start-Agent($argline) {
 # 0x80070005, while the same call from an ordinary shell succeeds. So it is
 # tried first and must not be relied on.
 #
-# What is left needs no privileges at all: end the agent abruptly and let
-# whatever supervises it put it back. A service has failure actions configured
-# at install (restart after five seconds); the user-scope task has
-# restart-on-failure. A clean stop would not trigger either -- it has to look
-# like a crash, which is precisely what killing it is.
+# Next comes a detached process, created by WMI so that neither the session nor
+# the job of the agent's task takes it along.
+#
+# What is left for a service needs no privileges at all: end the agent abruptly
+# and let the service manager put it back with the failure actions configured at
+# install. A clean stop would not trigger them -- it has to look like a crash,
+# which is precisely what killing it is. Task Scheduler does not restart a task
+# whose process was killed, so a user agent is left running instead.
+function Get-RestartArguments {
+    $manage = (Join-Path $StateDir 'manage.ps1').Replace("'", "''")
+    $inner = "& ([scriptblock]::Create((Get-Content -LiteralPath '$manage' -Raw))) -StartOnly -Scope $Scope"
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+    return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $enc"
+}
+
+$PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
 function Try-ScheduleRestart {
     try {
-        $manage = (Join-Path $StateDir 'manage.ps1').Replace("'", "''")
-        $inner = "& ([scriptblock]::Create((Get-Content -LiteralPath '$manage' -Raw))) -StartOnly -Scope $Scope"
-        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
-
-        $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-            -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $enc"
+        $action = New-ScheduledTaskAction -Execute $PowerShellExe -Argument (Get-RestartArguments)
         $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(5)
         $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable `
+            -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 
         if ($Scope -eq 'system') {
@@ -274,14 +319,22 @@ function Try-ScheduleRestart {
     }
 }
 
+function Try-DetachedRestart {
+    try {
+        $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create `
+            -Arguments @{ CommandLine = "`"$PowerShellExe`" $(Get-RestartArguments)" } -ErrorAction Stop
+        return $r.ReturnValue -eq 0
+    } catch {
+        return $false
+    }
+}
+
+# The service or task has to be up to date before this is called.
 function Restart-Agent($argline, $running) {
-    if (Try-ScheduleRestart) {
+    if ((Try-ScheduleRestart) -or (Try-DetachedRestart)) {
         Write-Host "the agent will restart in a few seconds"
         return
     }
-
-    Write-Host "could not schedule a restart from inside this session; ending the"
-    Write-Host "agent instead and letting its supervisor bring it back."
 
     if ($running.Count -eq 0) {
         # Nothing to end. Starting it here is safe precisely because there is
@@ -289,6 +342,11 @@ function Restart-Agent($argline, $running) {
         Start-Agent $argline
         return
     }
+    if ($Scope -ne 'system' -or (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue).Status -ne 'Running') {
+        Die 'everything is installed, but the running agent could not be restarted and was left alone; the new one starts with the next boot or logon'
+    }
+    Write-Host "could not schedule a restart from inside this session; ending the"
+    Write-Host "agent instead and letting its supervisor bring it back."
     # Everything is already committed -- binary swapped, manifest written -- so
     # it does not matter that this also ends the session running these lines.
     $running | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -473,6 +531,8 @@ if ($Scope -eq 'system') {
     # be able to exist at once.
     $TaskName   = "multiSSH agent ($env:USERNAME)"
 }
+# Tasks of both scopes share one namespace; a user's must not be in SYSTEM's way.
+if ($Scope -eq 'user') { $RestartTaskName = "$RestartTaskName ($env:USERNAME)" }
 $Binary   = Join-Path $InstallDir 'multissh-agent.exe'
 $Manifest = Join-Path $StateDir 'manifest.json'
 
@@ -488,7 +548,18 @@ if ($NoTcpForwarding -and ($Update -or $Rollback -or $Uninstall -or $StartOnly))
 if ($StartOnly) {
     $m = Get-Manifest
     if (-not $m) { Die "nothing installed here (no $Manifest)" }
+    $running = @(Find-AgentProcesses $Binary)
     Stop-Agent
+    # A system agent from before the service is a task; Start-Agent makes it one.
+    if ($Scope -eq 'system') {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+    # Task Scheduler ignores a start while it still counts the old one as running.
+    for ($i = 0; $i -lt 30 -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State -eq 'Running'; $i++) {
+        Start-Sleep -Seconds 1
+    }
     Start-Agent $m.args
     Unregister-ScheduledTask -TaskName $RestartTaskName -Confirm:$false -ErrorAction SilentlyContinue
     exit 0
@@ -497,11 +568,21 @@ if ($StartOnly) {
 # ------------------------------------------------------------- uninstall
 
 if ($Uninstall) {
-    $m = Get-Manifest
+    # System state that others could write to must not decide what is stopped or
+    # deleted. The rest of the agent is removed by its fixed names, and the
+    # directory is left for the administrator.
+    $untrusted = $null
+    if ($Scope -eq 'system' -and (Test-Path -LiteralPath $StateDir)) {
+        $items = @(Get-Item -LiteralPath $StateDir -Force)
+        if (-not (Get-StateProblem $items[0])) { $items += @(Get-ChildItem -LiteralPath $StateDir -Force) }
+        $untrusted = $items | ForEach-Object { Get-StateProblem $_ } | Select-Object -First 1
+    }
+    if ($untrusted) { $m = @{ binary = $Binary; state = $null } }
+    else { $m = Get-Manifest }
     if (-not $m) { Die "nothing installed here (no $Manifest)" }
     Write-Host "will remove:"
     Write-Host "  $($m.binary)"
-    Write-Host "  $($m.state)  (host key, certificate)"
+    if ($m.state) { Write-Host "  $($m.state)  (host key, certificate)" }
     Write-Host "  scheduled task '$TaskName'"
     if (-not $Yes) {
         $c = Read-Host 'remove, including the keys? [y/N]'
@@ -524,14 +605,21 @@ if ($Uninstall) {
 
     Remove-AgentTask
     Unregister-ScheduledTask -TaskName $RestartTaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force $m.state -ErrorAction SilentlyContinue
+    if ($m.state) { Remove-Item -Recurse -Force $m.state -ErrorAction SilentlyContinue }
     if (Test-Path $m.binary) {
         Move-Item -Force $m.binary "$($m.binary).removing" -ErrorAction SilentlyContinue
     }
     Remove-Item -Force "$($m.binary).prev", "$($m.binary).new" -ErrorAction SilentlyContinue
     Get-ChildItem -Path $InstallDir -Filter 'multissh-agent.exe.prev.*' -ErrorAction SilentlyContinue |
         ForEach-Object { Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue }
-    Write-Host 'removed.'
+    if ($untrusted) {
+        Write-Host "removed, except for ${untrusted}"
+        Write-Host "Nothing in it was used or deleted. Delete it, as administrator, with"
+        Write-Host "  cmd /c rd /s /q `"$StateDir`""
+        Write-Host 'and revoke its host key on the proxy.'
+    } else {
+        Write-Host 'removed.'
+    }
 
     Stop-Agent
     if ($running.Count -gt 0) {
@@ -707,6 +795,8 @@ if ($Scope -eq 'system') {
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 }
 
+# Noted before the binary is renamed aside.
+$running = @(Find-AgentProcesses $Binary)
 Download-Binary
 
 # The agent generates its own key, so no ssh-keygen is needed -- a stock
@@ -780,11 +870,19 @@ if ($NoTcpForwarding) {
 # Keep a copy so update and uninstall work when the proxy is gone.
 try { Invoke-WebRequest -Uri "$BaseUrl/install.ps1" -OutFile (Join-Path $StateDir 'manage.ps1') -UseBasicParsing } catch {}
 
-Start-Agent $argline
+if ($running.Count -gt 0) {
+    # Through the agent's own session the restart ends this script, so it comes
+    # after everything else.
+    Set-AgentDefinition $argline
+    $done = 'installed; restarting the running agent'
+} else {
+    Start-Agent $argline
+    $done = 'installed and running'
+}
 
 Write-Host ""
 Warn-IfBlocked
-Write-Host "  installed and running"
+Write-Host "  $done"
 Write-Host ""
 Write-Host "  canonical  $($resp.canonical)   always works"
 Write-Host "  friendly   $($resp.friendly)   yours unless another machine already holds it"
@@ -805,3 +903,4 @@ Write-Host "    & ([scriptblock]::Create((Get-Content `$m -Raw))) -Update"
 Write-Host "    & ([scriptblock]::Create((Get-Content `$m -Raw))) -Rollback"
 Write-Host "    & ([scriptblock]::Create((Get-Content `$m -Raw))) -Uninstall"
 Write-Host ""
+if ($running.Count -gt 0) { Restart-Agent $argline $running }

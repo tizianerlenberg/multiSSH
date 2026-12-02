@@ -474,7 +474,8 @@ func TestPowerShellSupportsBothScopes(t *testing.T) {
 	// service now. Checked against that function alone: the one-shot restart
 	// task legitimately runs as SYSTEM, and asserting over the whole script
 	// made a correct change look like a regression.
-	starter := section(t, script, `^function Start-Agent\(\$argline\) \{`, `^\}`)
+	starter := section(t, script, `^function Set-AgentDefinition\(\$argline\) \{`, `^\}`) +
+		section(t, script, `^function Start-Agent\(\$argline\) \{`, `^\}`)
 	if strings.Contains(starter, "-LogonType ServiceAccount") {
 		t.Error("Start-Agent still registers a scheduled task for the system scope; it installs a service now")
 	}
@@ -857,7 +858,8 @@ func TestPowerShellRestartsFromOutsideTheSession(t *testing.T) {
 	}
 
 	sched := section(t, script, `^function Try-ScheduleRestart \{`, `^\}`)
-	if !strings.Contains(sched, "-EncodedCommand $enc") {
+	command := section(t, script, `^function Get-RestartArguments \{`, `^\}`)
+	if !strings.Contains(sched, "Get-RestartArguments") || !strings.Contains(command, "-EncodedCommand $enc") {
 		t.Error("the scheduled command is not encoded, so quoting decides whether it runs")
 	}
 	if !strings.Contains(sched, "catch") {

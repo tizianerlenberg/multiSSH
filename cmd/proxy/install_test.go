@@ -13,6 +13,19 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func testCA(t *testing.T) ssh.PublicKey {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return caPub
+}
+
 func renderedInstaller(t *testing.T, builds map[string]string) string {
 	t.Helper()
 
@@ -23,16 +36,7 @@ func renderedInstaller(t *testing.T, builds map[string]string) string {
 		}
 	}
 
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	caPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	return installScript(newDistributor(dir), caPub,
+	return installScript(newDistributor(dir), testCA(t),
 		"https://multissh.example.com", []string{"wss://multissh.example.com/agent"}, true)
 }
 

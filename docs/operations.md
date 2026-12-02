@@ -28,7 +28,27 @@ irm https://multissh.example.com/install.ps1 | iex                    # windows,
 Re-running the installer on an enrolled machine triggers a signed release
 check. On Linux and macOS it restarts the agent. On Windows it queues a check
 in the running agent. Pass `--reenroll` on POSIX or `-Reenroll` on Windows to
-enrol again while keeping the host key and machine name. Set startup
+enrol again while keeping the host key and machine name. That restarts the
+running agent as its last step, after every file is written and the summary is
+printed, so it can be run through the agent itself; the session then ends. On
+macOS a one-shot launchd job does the restart and logs a failure to
+`restart.log` in the state directory. On Windows a one-shot scheduled task runs
+`manage.ps1 -StartOnly`, or a detached process does if the task cannot be
+registered. If neither works, a system agent is ended and its service starts it
+again; a user agent is left running on the old binary, with an error, until the
+next logon (see [#35](https://github.com/tizianerlenberg/multiSSH/issues/35)).
+
+A Windows system agent installed by an older installer may have state that
+inherited the access rights of `%ProgramData%`, readable by every local user.
+The installer refuses such state for everything except `-Uninstall`, which
+removes the service, task and binary by their fixed names, reads nothing in the
+state and leaves it in place. Treat the host key as exposed: delete the
+directory as administrator (`cmd /c rd /s /q "%ProgramData%\multiSSH"`, which
+does not follow links), install afresh with a new key, and revoke the old one.
+Download the installer again for that; never run `manage.ps1` from refused
+state.
+
+Set startup
 options at enrolment by passing `--update-channel=beta` or `--no-self-update`
 to `install.sh`. On an existing Linux or macOS install, edit the systemd unit
 or launchd plist to pass `-update-channel=beta` or `-self-update=false` and
